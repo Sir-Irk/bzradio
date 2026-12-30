@@ -1,4 +1,21 @@
 //! Run the station, validate its library, or play a single WAV for diagnostics.
+
+// The bot can outlive its SSH terminal. A failed log write must never panic
+// a player task or prevent a successful cache load from reaching the caller.
+macro_rules! log_info {
+    ($($args:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($args)*);
+    }};
+}
+
+macro_rules! log_error {
+    ($($args:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($args)*);
+    }};
+}
+
 mod audio;
 mod bot;
 mod commands;
@@ -53,7 +70,7 @@ async fn main() -> Result<()> {
     let guild: GuildId = server.parse()?;
     let channel: ChannelId = channel.parse()?;
     let frames = audio::load(Path::new(path))?;
-    println!("Prepared {} Opus frames from {path}", frames.len());
+    log_info!("Prepared {} Opus frames from {path}", frames.len());
     let (tx, mut rx) = mpsc::channel(1);
     let intents = gateway_intents::GUILDS | gateway_intents::GUILD_VOICE_STATES;
     let client = Client::builder(token.trim(), intents).event_handler(Bot(tx));
@@ -63,7 +80,7 @@ async fn main() -> Result<()> {
             .await
             .map_err(|_| "timed out waiting for Discord login")?
             .ok_or("gateway closed before READY")?;
-        println!("Bot {bot} requesting voice channel {channel} in {guild}");
+        log_info!("Bot {bot} requesting voice channel {channel} in {guild}");
         ctx.join_voice(guild, channel, false, true).await?;
 
         // Save the outcome so even a failed test requests a disconnect.
@@ -74,7 +91,7 @@ async fn main() -> Result<()> {
         .await;
         ctx.leave_voice(guild, false, true).await?;
         wait_for_state(&ctx, guild, VoiceConnectionStatus::Disconnected).await?;
-        println!("Left voice");
+        log_info!("Left voice");
         result.map_err(|_| "voice test timed out")?
     };
 
@@ -133,7 +150,7 @@ async fn play(voice: &VoiceRuntimeHandle, frames: &[VoiceOpusFrame]) -> Result<(
     if version == 0 {
         return Err("no DAVE negotiated, refusing playback".into());
     }
-    println!(
+    log_info!(
         "Joined with {:?} and DAVE v{version}. Waiting for a listener.",
         voice.state().selected_mode
     );
@@ -145,7 +162,7 @@ async fn play(voice: &VoiceRuntimeHandle, frames: &[VoiceOpusFrame]) -> Result<(
     let total: Duration = frames.iter().map(|frame| frame.duration).sum();
     let total_text = format_duration(total);
     let mut elapsed = Duration::ZERO;
-    println!("{} / {total_text}", format_duration(elapsed));
+    log_info!("{} / {total_text}", format_duration(elapsed));
     voice.set_speaking(VoiceSpeakingFlags::MICROPHONE, 0)?;
     let period = Duration::from_millis(20);
     let mut clock = time::interval(period);
@@ -160,7 +177,7 @@ async fn play(voice: &VoiceRuntimeHandle, frames: &[VoiceOpusFrame]) -> Result<(
         let previous_second = elapsed.as_secs();
         elapsed += frame.duration;
         if elapsed.as_secs() != previous_second {
-            println!("{} / {total_text}", format_duration(elapsed));
+            log_info!("{} / {total_text}", format_duration(elapsed));
         }
     }
     // Discord specifies five silent Opus frames before speaking stops.
@@ -169,7 +186,7 @@ async fn play(voice: &VoiceRuntimeHandle, frames: &[VoiceOpusFrame]) -> Result<(
         voice.send_opus_frame(&[0xf8, 0xff, 0xfe], period).await?;
     }
     voice.set_speaking(VoiceSpeakingFlags::default(), 0)?;
-    println!(
+    log_info!(
         "Sent {} audio frames. Confirm the sound in Discord.",
         frames.len()
     );

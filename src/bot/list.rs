@@ -1,5 +1,7 @@
-//! Each list message owns its displayed order. A dropdown must never resolve
-//! an old offset against a newer shuffle or playback position.
+//! Dropdowns use a fixed song order so a shuffle cannot change a selection.
+//! Read-only queue pages show the current requests on every click.
+mod queue;
+
 use super::{Context, Handler, Input, MessageId, Player, Result, Track};
 use crate::display::{format_duration, safe_text};
 use discordrs::{
@@ -13,7 +15,7 @@ use discordrs::{
 };
 use std::fmt::Write;
 
-const PAGE_SIZE: usize = 5;
+const PAGE_SIZE: usize = 10;
 const ROTATION_LIMIT: usize = 25;
 const SEARCH_LIMIT: usize = 100;
 const HISTORY: usize = 8;
@@ -36,6 +38,7 @@ pub(super) struct Listing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Page(usize),
+    QueuePage(usize),
     Queue(usize),
 }
 
@@ -55,10 +58,9 @@ impl Control {
 fn parse_action(kind: ComponentType, id: &str, values: &[String]) -> Option<Action> {
     let (op, page) = id.strip_prefix("bz:list:")?.split_once(':')?;
     let page = page.parse::<usize>().ok()?;
-    if page >= SEARCH_LIMIT.div_ceil(PAGE_SIZE) {
-        return None;
-    }
     match (op, kind, values) {
+        ("requests", ComponentType::BUTTON, []) => Some(Action::QueuePage(page)),
+        _ if page >= SEARCH_LIMIT.div_ceil(PAGE_SIZE) => None,
         ("page", ComponentType::BUTTON, []) => Some(Action::Page(page)),
         ("queue", ComponentType::STRING_SELECT, [value]) => {
             let index = value.parse::<usize>().ok()?;
@@ -98,7 +100,9 @@ impl Handler {
             _ => None,
         };
         let ack = match &pending {
-            Some((_, Action::Page(_))) => InteractionResponse::DeferredUpdateMessage,
+            Some((_, Action::Page(_) | Action::QueuePage(_))) => {
+                InteractionResponse::DeferredUpdateMessage
+            }
             Some((_, Action::Queue(_))) => InteractionResponse::defer(true),
             None => InteractionResponse::reply(
                 InteractionMessage::new()
@@ -112,7 +116,7 @@ impl Handler {
             .await
             .is_err()
         {
-            eprintln!("Could not acknowledge the list interaction.");
+            log_error!("Could not acknowledge the list interaction.");
             return;
         }
         if let Some((slot, action)) = pending {
@@ -129,11 +133,19 @@ impl Handler {
 // Titles and uploaders are untrusted text inside Discord markdown.
 fn markdown(text: &str, limit: usize) -> String {
     let mut out = String::new();
+    // Count the escape itself so ten rows fit even with punctuation-heavy titles.
+    let mut remaining = limit;
     for ch in safe_text(text, limit).chars() {
-        if matches!(
+        let escape = matches!(
             ch,
             '\\' | '`' | '*' | '_' | '~' | '|' | '[' | ']' | '<' | '>'
-        ) {
+        );
+        let units = ch.len_utf16() + usize::from(escape);
+        if units > remaining {
+            break;
+        }
+        remaining -= units;
+        if escape {
             out.push('\\');
         }
         out.push(ch);
@@ -159,11 +171,22 @@ fn duration(track: &Track) -> String {
         .unwrap_or_else(|| "--:--".into())
 }
 
-fn button(page: usize, label: &str, disabled: bool) -> CustomButton {
-    let mut button = CustomButton::new(ButtonStyle::SECONDARY, format!("bz:list:page:{page}"));
-    button.label = Some(label.into());
-    button.disabled = Some(disabled);
-    button
+fn pagination(op: &str, page: usize, pages: usize) -> Component {
+    let button = |target: usize, label: &str, disabled: bool| {
+        let mut button =
+            CustomButton::new(ButtonStyle::SECONDARY, format!("bz:list:{op}:{target}"));
+        button.label = Some(label.into());
+        button.disabled = Some(disabled);
+        button
+    };
+    let mut counter = CustomButton::new(ButtonStyle::SECONDARY, "bz:list:counter");
+    counter.label = Some(format!("{} / {pages}", page + 1));
+    counter.disabled = Some(true);
+    ButtonRow::new()
+        .add_button(button(page.saturating_sub(1), "‹  Previous", page == 0))
+        .add_button(counter)
+        .add_button(button(page + 1, "Next  ›", page + 1 == pages))
+        .into()
 }
 
 struct Page {
@@ -171,18 +194,11 @@ struct Page {
     rows: Vec<Component>,
 }
 
-fn render(
-    tracks: &[Track],
-    page: usize,
+fn header(
     playing: Option<(&Track, bool)>,
     search: Option<&Search>,
-) -> Option<Page> {
-    let pages = tracks.len().div_ceil(PAGE_SIZE);
-    if page >= pages {
-        return None;
-    }
-    let start = page * PAGE_SIZE;
-    let end = (start + PAGE_SIZE).min(tracks.len());
+    heading: &str,
+) -> (Embed, String) {
     let mut embed = Embed::new();
     embed.color = Some(0xfa532f);
     let mut text = String::new();
@@ -200,34 +216,57 @@ fn render(
             text.push_str(&markdown(&track.artist, 96));
             text.push_str("  ·  ");
         }
-        writeln!(text, "{}\n\n**Next in rotation**", duration(track)).unwrap();
+        writeln!(text, "{}\n\n**{heading}**", duration(track)).unwrap();
     } else {
         embed.author = Some(EmbedAuthor::new("📻  THE BONE ZONE RADIO"));
-        embed.title = Some("Next in rotation".into());
+        embed.title = Some(heading.into());
     }
+    (embed, text)
+}
 
+fn song_row(text: &mut String, index: usize, track: &Track, select: Option<&mut StringSelect>) {
+    let number = index + 1;
+    let name = title(track);
+    let time = duration(track);
+    let artist = track.artist.trim();
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    writeln!(text, "`{number:02}`  **{}**  `{time}`", markdown(name, 120)).unwrap();
+    if !artist.is_empty() {
+        writeln!(text, "　　{}", markdown(artist, 96)).unwrap();
+    }
+    if let Some(select) = select {
+        let mut choice = SelectOption::new(
+            &format!("{number:02}  ·  {}", safe_text(name, 90)),
+            &index.to_string(),
+        );
+        choice.description = Some(if artist.is_empty() {
+            time
+        } else {
+            safe_text(&format!("{time}  ·  {artist}"), 100)
+        });
+        select.options.push(choice);
+    }
+}
+
+fn render(
+    tracks: &[Track],
+    page: usize,
+    playing: Option<(&Track, bool)>,
+    search: Option<&Search>,
+) -> Option<Page> {
+    let pages = tracks.len().div_ceil(PAGE_SIZE);
+    if page >= pages {
+        return None;
+    }
+    let start = page * PAGE_SIZE;
+    let end = (start + PAGE_SIZE).min(tracks.len());
+    let (mut embed, mut text) = header(playing, search, "Next in rotation");
     let mut select = StringSelect::new(format!("bz:list:queue:{page}"));
     select.placeholder = Some("Queue a song…".into());
     for (i, track) in tracks.iter().enumerate().take(end).skip(start) {
-        let number = i + 1;
-        let name = title(track);
-        let time = duration(track);
-        let artist = track.artist.trim();
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        writeln!(text, "`{number:02}`  **{}**  `{time}`", markdown(name, 120)).unwrap();
-        let mut choice = SelectOption::new(
-            &format!("{number:02}  ·  {}", safe_text(name, 90)),
-            &i.to_string(),
-        );
-        if !artist.is_empty() {
-            writeln!(text, "　　{}", markdown(artist, 96)).unwrap();
-            choice.description = Some(safe_text(&format!("{time}  ·  {artist}"), 100));
-        } else {
-            choice.description = Some(time);
-        }
-        select.options.push(choice);
+        song_row(&mut text, i, track, Some(&mut select));
     }
     embed.description = Some(text.trim_end().to_owned());
     let first = start + 1;
@@ -244,17 +283,9 @@ fn render(
     };
     embed.footer = Some(EmbedFooter::new(format!("{range}  •  The Bone Zone Radio")));
     let mut rows = vec![SelectRow::new(select).into()];
-    if search.is_some() && pages == 1 {
-        return Some(Page { embed, rows });
+    if search.is_none() || pages > 1 {
+        rows.push(pagination("page", page, pages));
     }
-    let mut counter = CustomButton::new(ButtonStyle::SECONDARY, "bz:list:counter");
-    counter.label = Some(format!("{} / {pages}", page + 1));
-    counter.disabled = Some(true);
-    let buttons = ButtonRow::new()
-        .add_button(button(page.saturating_sub(1), "‹  Previous", page == 0))
-        .add_button(counter)
-        .add_button(button(page + 1, "Next  ›", page + 1 == pages));
-    rows.push(buttons.into());
     Some(Page { embed, rows })
 }
 
@@ -336,9 +367,11 @@ impl Player {
     }
 
     async fn apply_list(&mut self, id: MessageId, action: Action) -> Result<Option<String>> {
-        let list = self.lists.iter().find(|l| l.message == id).ok_or(EXPIRED)?;
-        match action {
+        let listing = || self.lists.iter().find(|l| l.message == id).ok_or(EXPIRED);
+        let edit = match action {
+            Action::QueuePage(page) => self.queue_edit(id, page)?,
             Action::Page(page) => {
+                let list = listing()?;
                 let Page { mut embed, rows } = render(
                     &list.tracks,
                     page,
@@ -354,14 +387,10 @@ impl Player {
                         .get_or_insert_with(|| EmbedImage::new("attachment://record.png"));
                     edit = edit.attachments(vec![MessageAttachment::keep(record)]);
                 }
-                self.ctx
-                    .http
-                    .edit_message(self.station.channel, id, &edit.embeds(vec![embed]))
-                    .await?;
-                Ok(None)
+                edit.embeds(vec![embed])
             }
             Action::Queue(index) => {
-                let selected = list.tracks.get(index).ok_or(EXPIRED)?;
+                let selected = listing()?.tracks.get(index).ok_or(EXPIRED)?;
                 let track = self
                     .radio
                     .songs
@@ -369,13 +398,18 @@ impl Player {
                     .find(|t| t.source == selected.source)
                     .ok_or("That track is no longer in rotation. Open a fresh list.")?;
                 self.radio.queue.push_back(track.clone());
-                Ok(Some(format!(
+                return Ok(Some(format!(
                     "Queued **{}** • {} waiting",
                     markdown(title(track), 160),
                     self.radio.queue.len()
-                )))
+                )));
             }
-        }
+        };
+        self.ctx
+            .http
+            .edit_message(self.station.channel, id, &edit)
+            .await?;
+        Ok(None)
     }
 
     pub(super) async fn handle_list(&mut self, control: Control) {
@@ -401,7 +435,7 @@ impl Player {
                 )
                 .await
             }
-            Action::Page(_) => {
+            Action::Page(_) | Action::QueuePage(_) => {
                 http.create_followup_message_with_application_id(
                     control.application,
                     &control.token,
@@ -411,7 +445,7 @@ impl Player {
             }
         };
         if sent.is_err() {
-            eprintln!("Could not send the private list response.");
+            log_error!("Could not send the private list response.");
         }
     }
 }
@@ -422,7 +456,7 @@ mod tests {
     use crate::radio::Source;
     use std::time::Duration;
 
-    fn track(index: usize) -> Track {
+    pub(super) fn track(index: usize) -> Track {
         Track {
             source: Source::File(format!("private/{index}.wav").into()),
             title: format!("DJ - Song {index}"),
@@ -433,7 +467,7 @@ mod tests {
 
     #[test]
     fn pages_have_matching_numbers_controls_and_bounds() -> Result<()> {
-        let tracks: Vec<_> = (1..=12).map(track).collect();
+        let tracks: Vec<_> = (1..=25).map(track).collect();
         assert!(render(&[], 0, None, None).is_none());
         assert!(render(&tracks, 3, None, None).is_none());
         for page in 0..3 {
@@ -449,9 +483,17 @@ mod tests {
             assert_eq!(embed["title"], "Song 0");
             let menu = &json["components"][0]["components"][0];
             let options = menu["options"].as_array().unwrap();
-            assert_eq!(options.len(), if page == 2 { 2 } else { 5 });
+            assert_eq!(options.len(), if page == 2 { 5 } else { 10 });
+            let first = page * 10 + 1;
+            let last = (first + 9).min(tracks.len());
+            assert!(
+                embed["footer"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("Songs {first}–{last} of 25"))
+            );
             for (i, option) in options.iter().enumerate() {
-                let index = page * 5 + i;
+                let index = page * 10 + i;
                 let values = [option["value"].as_str().unwrap().to_owned()];
                 assert_eq!(
                     parse_action(
@@ -495,7 +537,7 @@ mod tests {
             query: "CHVCHES".into(),
             total: tracks.len(),
         };
-        let last = render(&tracks, 6, Some((&track(0), false)), Some(&search)).unwrap();
+        let last = render(&tracks, 3, Some((&track(0), false)), Some(&search)).unwrap();
         let msg = CreateMessage::new()
             .embeds(vec![last.embed])
             .components(last.rows);
@@ -525,9 +567,9 @@ mod tests {
             ),
             Some(Action::Queue(32))
         );
-        assert_eq!(json["components"][1]["components"][1]["label"], "7 / 7");
+        assert_eq!(json["components"][1]["components"][1]["label"], "4 / 4");
         assert_eq!(json["components"][1]["components"][2]["disabled"], true);
-        assert!(render(&tracks, 7, None, Some(&search)).is_none());
+        assert!(render(&tracks, 4, None, Some(&search)).is_none());
         Ok(())
     }
 
@@ -548,13 +590,21 @@ mod tests {
             .validate()?;
         search.total = 123;
         let tracks: Vec<_> = (1..=SEARCH_LIMIT).map(track).collect();
-        let last = render(&tracks, 19, None, Some(&search)).unwrap();
-        assert!(
-            last.embed
-                .footer
-                .unwrap()
-                .text
-                .contains("Showing the top 100")
+        let last = render(&tracks, 9, None, Some(&search)).unwrap();
+        assert!(render(&tracks, 10, None, Some(&search)).is_none());
+        let footer = &last.embed.footer.as_ref().unwrap().text;
+        assert!(footer.contains("91–100 of 123"));
+        assert!(footer.contains("Showing the top 100"));
+        let rows = serde_json::to_value(last.rows)?;
+        let menu = &rows[0]["components"][0];
+        assert_eq!(menu["options"][9]["value"], "99");
+        assert_eq!(
+            parse_action(
+                ComponentType::STRING_SELECT,
+                menu["custom_id"].as_str().unwrap(),
+                &["99".into()]
+            ),
+            Some(Action::Queue(99))
         );
         Ok(())
     }
@@ -565,7 +615,7 @@ mod tests {
         song.title = "`**@everyone\n🦴".repeat(100);
         song.artist = "[name](url)".repeat(80);
         song.duration = None;
-        let songs = vec![song.clone(); 5];
+        let songs = vec![song.clone(); PAGE_SIZE];
         for state in [None, Some((&song, true))] {
             let page = render(&songs, 0, state, None).unwrap();
             let text = page.embed.description.as_ref().unwrap();
@@ -586,28 +636,66 @@ mod tests {
     }
 
     #[test]
+    fn full_page_of_escaped_titles_fits_and_keeps_all_ten_choices() -> Result<()> {
+        let mut song = track(0);
+        song.title = "*".repeat(200);
+        song.artist = "_".repeat(200);
+        let songs = vec![song.clone(); 10];
+        let search = Search {
+            query: "ten".into(),
+            total: 10,
+        };
+        for header in [None, Some(&search)] {
+            let page = render(&songs, 0, Some((&song, false)), header).unwrap();
+            let description = page.embed.description.as_deref().unwrap();
+            assert!(description.encode_utf16().count() <= 4096);
+            assert!(description.contains("`10`"));
+            let msg = CreateMessage::new()
+                .embeds(vec![page.embed])
+                .components(page.rows);
+            msg.validate()?;
+            let json = serde_json::to_value(msg)?;
+            let rows = json["components"].as_array().unwrap();
+            if header.is_some() {
+                assert_eq!(rows.len(), 1);
+            }
+            let options = rows[0]["components"][0]["options"].as_array().unwrap();
+            assert_eq!(options.len(), 10);
+            assert_eq!(options[9]["value"], "9");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn controls_reject_unrelated_or_invalid_values() {
         let select = ComponentType::STRING_SELECT;
-        assert!(parse_action(select, "bz:list:queue:0", &["5".into()]).is_none());
+        assert!(parse_action(select, "bz:list:queue:0", &["10".into()]).is_none());
+        assert!(parse_action(select, "bz:list:queue:1", &["9".into()]).is_none());
         assert!(parse_action(select, "bz:list:queue:1", &[]).is_none());
         assert!(parse_action(select, "bz:list:queue:0", &["1".into(), "2".into()]).is_none());
-        assert!(parse_action(ComponentType::BUTTON, "bz:list:page:20", &[]).is_none());
+        assert!(parse_action(ComponentType::BUTTON, "bz:list:page:10", &[]).is_none());
         assert!(parse_action(ComponentType::BUTTON, "other:page:0", &[]).is_none());
     }
 
-    #[tokio::test]
-    async fn selection_follows_the_displayed_source_after_rotation_changes() -> Result<()> {
+    pub(super) fn player() -> Result<Player> {
         let mut config: super::super::Config =
             serde_json::from_str(include_str!("../../radio.example.json"))?;
-        let http =
-            discordrs::Client::builder("test", discordrs::gateway_intents::GUILDS).rest_only();
-        let ctx = Context::new(http, Default::default());
-        let (mut player, _tx) = Player::new(
+        let http = discordrs::RestClient::builder("test", None)
+            .api_base("offline://test")
+            .build()?;
+        let ctx = Context::new(http.into(), Default::default());
+        let (player, _tx) = Player::new(
             ctx,
             "42".parse()?,
             config.stations.remove(0),
             Default::default(),
         );
+        Ok(player)
+    }
+
+    #[tokio::test]
+    async fn selection_follows_the_displayed_source_after_rotation_changes() -> Result<()> {
+        let mut player = player()?;
         let id = "84".parse()?;
         player.lists.push_front(Listing {
             message: id,

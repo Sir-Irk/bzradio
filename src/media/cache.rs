@@ -77,7 +77,7 @@ impl Library {
         if policy == CachePolicy::PreferCache
             && let Some(saved) = Snapshot::read(path, &sources)
         {
-            println!("Loaded cached playlists from {}", path.display());
+            log_info!("Loaded cached playlists from {}", path.display());
             return Ok(saved);
         }
 
@@ -87,7 +87,7 @@ impl Library {
             sources,
         };
         if let Err(err) = fresh.save(path) {
-            eprintln!("Could not save playlist cache {}: {err}", path.display());
+            log_error!("Could not save playlist cache {}: {err}", path.display());
             // Allow a cold start on read-only storage, but never claim a manual
             // refresh succeeded if the old snapshot would return on restart.
             if policy == CachePolicy::Fetch {
@@ -96,7 +96,7 @@ impl Library {
                 );
             }
         } else {
-            println!("Saved fresh playlists to {}", path.display());
+            log_info!("Saved fresh playlists to {}", path.display());
         }
         Ok(fresh)
     }

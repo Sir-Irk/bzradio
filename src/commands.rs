@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const HELP: &str = "**BzRadio**\n\
 `radio` start the library • `play [title or URL]` • `pause` • `leave`\n\
 `queue <title, number or URL>` • `next [count]` • `back [count]` • `shuffle` • `loop`\n\
-`list` browse rotation and queue a song • `listq` show queued requests\n\
+`list` browse rotation and queue a song • `listq` browse requests, oldest first (10 per page)\n\
 `find <artist or title>` fuzzy search and queue a match • `player` • `link`\n\
 `update` fetch additions • `update force` refetch both lists and apply removals\n\
 `add <URL>` • `playlist <ID or URL>` • `clearp` • `clearq`\n\
@@ -316,11 +316,10 @@ impl Player {
                 }
                 String::new()
             }
-            "listq" => list(
-                &format!("{} queued", self.radio.queue.len()),
-                &self.radio.queue,
-                false,
-            ),
+            "listq" => {
+                self.post_queue().await?;
+                String::new()
+            }
             "clear" => "Use clearp for the playlist or clearq for requests.".into(),
             "clearq" => {
                 self.radio.queue.clear();

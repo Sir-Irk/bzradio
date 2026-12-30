@@ -99,7 +99,7 @@ impl Station {
             return Ok(false);
         }
         request.await.map_err(|err| {
-            eprintln!(
+            log_error!(
                 "Could not request voice disconnect in {}: {err}",
                 self.guild
             );
@@ -139,7 +139,7 @@ impl Station {
 pub async fn check(policy: CachePolicy) -> Result<()> {
     for station in config()?.stations {
         let (tracks, ads) = station.load(policy).await?;
-        println!(
+        log_info!(
             "Server {} • channel {} • {} tracks • {} commercials",
             station.guild,
             station.channel,
@@ -147,7 +147,7 @@ pub async fn check(policy: CachePolicy) -> Result<()> {
             ads.len()
         );
         for track in tracks.iter().take(10) {
-            println!("{}", safe_text(&track.title, 100));
+            log_info!("{}", safe_text(&track.title, 100));
         }
     }
     Ok(())
@@ -228,7 +228,7 @@ impl EventHandler for Handler {
         if let Some(symbol) = loading_emoji(&guild.emojis)
             && station.loading_emoji.set(symbol.clone()).is_ok()
         {
-            println!("Server {} • loading emoji {symbol}", station.guild);
+            log_info!("Server {} • loading emoji {symbol}", station.guild);
         }
         // Login and reconnect snapshots can be the only evidence that we
         // were already in voice or that a previous leave succeeded.
@@ -256,7 +256,7 @@ impl EventHandler for Handler {
         } else {
             &self.config.prefix
         };
-        println!("Ready as {} • commands via {mode}", ready.user.username);
+        log_info!("Ready as {} • commands via {mode}", ready.user.username);
     }
 
     async fn message_create(&self, ctx: Context, msg: Arc<Message>) {
@@ -292,11 +292,11 @@ impl EventHandler for Handler {
             return;
         };
         if let Err(err) = tx.try_send(Input::Command(request)) {
-            eprintln!("Command dropped in {guild}: {err}");
+            log_error!("Command dropped in {guild}: {err}");
             drop(workers);
             let busy = CreateMessage::new().content("The player is busy. Try again shortly.");
             if let Err(err) = ctx.http.create_message(station.channel, &busy).await {
-                eprintln!("Could not send busy response: {err}");
+                log_error!("Could not send busy response: {err}");
             }
         }
     }
@@ -364,6 +364,7 @@ pub struct Player {
     active: Option<Playback>,
     panel: Option<MessageId>,
     lists: VecDeque<list::Listing>,
+    queue_views: VecDeque<MessageId>,
     failed: usize,
     stopped_at: Duration,
 }
@@ -390,6 +391,7 @@ impl Player {
             active: None,
             panel: None,
             lists: VecDeque::new(),
+            queue_views: VecDeque::new(),
             failed: 0,
             stopped_at: Duration::ZERO,
         };
@@ -404,7 +406,7 @@ impl Player {
             .create_message(self.station.channel, &body)
             .await
         {
-            eprintln!("Could not send reply: {err}");
+            log_error!("Could not send reply: {err}");
         }
     }
 
@@ -424,7 +426,7 @@ impl Player {
             match http.create_message(channel, &body).await {
                 Ok(message) => Some(message.id),
                 Err(err) => {
-                    eprintln!("Could not post loading message: {err}");
+                    log_error!("Could not post loading message: {err}");
                     None
                 }
             }
@@ -433,7 +435,7 @@ impl Player {
             if let Err(err) = http.delete_message(channel, id).await
                 && err.discord_code() != Some(10008)
             {
-                eprintln!("Could not remove loading message: {err}");
+                log_error!("Could not remove loading message: {err}");
             }
         };
         Self::with_notice(shutdown, work, post, remove).await
@@ -538,7 +540,7 @@ impl Player {
                 voice.close().await?;
                 return Err("Use a regular voice channel with DAVE enabled.".into());
             }
-            println!(
+            log_info!(
                 "Joined {channel} with DAVE v{}",
                 voice.dave_status().protocol_version
             );
@@ -582,7 +584,7 @@ impl Player {
 
     async fn leave_quietly(&mut self) {
         if let Err(err) = self.leave().await {
-            eprintln!("Voice cleanup in {}: {err}", self.station.guild);
+            log_error!("Voice cleanup in {}: {err}", self.station.guild);
         }
     }
 
@@ -593,8 +595,8 @@ impl Player {
         {
             match time::timeout(Duration::from_secs(3), voice.close()).await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => eprintln!("Voice runtime close failed: {err}"),
-                Err(_) => eprintln!("Voice runtime close timed out"),
+                Ok(Err(err)) => log_error!("Voice runtime close failed: {err}"),
+                Err(_) => log_error!("Voice runtime close timed out"),
             }
         }
         // Closing the audio runtime consumes it. Keep the gateway state
@@ -645,7 +647,7 @@ impl Player {
                     Ok(channel) if channel.last_message_id.is_some_and(|last| last != id) => None,
                     Ok(_) => Some(id),
                     Err(err) => {
-                        eprintln!("Could not check the latest message, reusing player: {err}");
+                        log_error!("Could not check the latest message, reusing player: {err}");
                         Some(id)
                     }
                 }
@@ -704,7 +706,7 @@ impl Player {
                     }
                 }
                 Err(err) => {
-                    eprintln!("Player update failed: {err}");
+                    log_error!("Player update failed: {err}");
                     return;
                 }
             }
@@ -721,11 +723,11 @@ impl Player {
                     };
                     let archived = EditMessage::new().content(label);
                     if let Err(err) = http.edit_message(channel, old, &archived).await {
-                        eprintln!("Could not retire the previous player: {err}");
+                        log_error!("Could not retire the previous player: {err}");
                     }
                 }
             }
-            Err(err) => eprintln!("Player message failed: {err}"),
+            Err(err) => log_error!("Player message failed: {err}"),
         }
     }
 
@@ -735,7 +737,7 @@ impl Player {
             self.radio.finish(self.stopped_at);
         }
         if let Err(err) = outcome {
-            eprintln!("Playback failed: {err}");
+            log_error!("Playback failed: {err}");
             self.failed += 1;
             let disconnected = self.voice.as_ref().is_none_or(|(_, v)| !v.is_playable());
             if self.failed >= 3
@@ -984,10 +986,14 @@ mod tests {
         player.command(request("q", "A SONG")).await?;
         player.command(request("queue", "1")).await?;
         assert_eq!(player.radio.queue.len(), 2);
+        let queue = player.queue_message();
+        queue.validate()?;
         assert!(
-            player
-                .command(request("listq", ""))
-                .await?
+            queue.embeds.unwrap()[0]
+                .footer
+                .as_ref()
+                .unwrap()
+                .text
                 .contains("2 queued")
         );
         assert!(player.command(request("comrate", "-1")).await.is_err());

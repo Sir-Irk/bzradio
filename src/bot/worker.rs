@@ -60,12 +60,12 @@ impl Workers {
         let drain = async {
             while let Some(result) = tasks.join_next().await {
                 if let Err(err) = result {
-                    eprintln!("Player worker failed: {err}");
+                    log_error!("Player worker failed: {err}");
                 }
             }
         };
         if time::timeout(Duration::from_secs(15), drain).await.is_err() {
-            eprintln!("Timed out stopping {} player(s)", tasks.len());
+            log_error!("Timed out stopping {} player(s)", tasks.len());
             // Dropping the JoinSet aborts any remaining workers.
         }
     }
@@ -146,7 +146,7 @@ impl Player {
             Ok(text) if text.is_empty() => {}
             Ok(text) => self.reply(&text).await,
             Err(err) if err.is::<discordrs::DiscordError>() => {
-                eprintln!("Discord command error: {err}");
+                log_error!("Discord command error: {err}");
                 self.reply("Discord could not complete that command. Check permissions.")
                     .await;
             }

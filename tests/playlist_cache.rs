@@ -52,6 +52,48 @@ esac
     Ok(tmp)
 }
 
+// Like an SSH terminal after logout, this descriptor opens successfully but
+// rejects writes. Only redirect the child, leaving the test harness intact.
+fn disconnected_output() -> std::io::Result<std::process::Stdio> {
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    Ok(writer.into())
+}
+
+#[test]
+fn lost_stdout_does_not_interrupt_cache_save_or_load() -> std::io::Result<()> {
+    let tmp = fixture()?;
+    let dir = tmp.path();
+    for _ in 0..2 {
+        let out = Command::new(env!("CARGO_BIN_EXE_bzradio"))
+            .current_dir(dir)
+            .arg("check")
+            .stdout(disconnected_output()?)
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+    }
+    // The second process must have used the snapshot from the first.
+    assert_eq!(fs::read_to_string(dir.join("calls"))?.lines().count(), 2);
+    Ok(())
+}
+
+#[test]
+fn lost_stderr_keeps_cache_save_warnings_nonfatal() -> std::io::Result<()> {
+    let tmp = fixture()?;
+    let dir = tmp.path();
+    fs::write(dir.join(".playlist-cache"), "block directory creation")?;
+    let out = Command::new(env!("CARGO_BIN_EXE_bzradio"))
+        .current_dir(dir)
+        .arg("check")
+        .stderr(disconnected_output()?)
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Original"));
+    // Manual refresh must still report the real save failure to its caller.
+    check(dir, true, false);
+    Ok(())
+}
+
 #[test]
 fn cache_survives_restart_and_a_failed_second_playlist() -> std::io::Result<()> {
     let tmp = fixture()?;

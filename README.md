@@ -19,6 +19,11 @@ stations up to 15 seconds to remove loading messages, mark players stopped
 and leave voice. Run the same command again to update and restart. Use
 `./run.sh --mentions` if another bot owns the command prefix.
 
+Over SSH, you can run `tmux new -s bzradio` in the checkout before starting
+`./run.sh`. Press Ctrl+B, then D to detach. After reconnecting, use
+`tmux attach -t bzradio` to see the same console. The bot tolerates failed
+log writes, but it cannot recover output lost when a terminal closes.
+
 The launcher checks for another instance in this checkout. It stops on
 update or build errors, uncommitted edits to tracked files, or local commits
 missing from GitHub. Keep server settings in the ignored files below. Builds
@@ -90,9 +95,9 @@ lookup cannot bring the bot back into voice.
 | `.queue <title, number or URL>` or `.q` | Append a request. Numbers use the offsets from `.list`. Unmatched titles can search YouTube when enabled. |
 | `.next [N]` or `.n`, `.back [N]` or `.b` | Skip or jump through the playlist. Plain next consumes a queued request first. |
 | `.loop`, `.shuffle` | Toggle repeat or randomize the playlist while retaining the current song. |
-| `.list` | Browse up to 25 rotation songs in the On Air embed, five per page. Pick a song from the dropdown to queue it. |
+| `.list` | Browse up to 25 rotation songs in the On Air embed, ten per page. Pick a song from the dropdown to queue it. |
 | `.find <query>` | Search the music library by artist and title, then queue a result from the dropdown. |
-| `.listq` | Show queued requests in playback order. |
+| `.listq` | Browse waiting requests, oldest first, ten per page. The compact embed shows the queue count and the current track during playback. |
 | `.update` | Rescan local files, fetch both configured YouTube lists and add new songs to the current rotation. |
 | `.update force` | Fetch both lists from scratch and rebuild the rotation, including title changes and removals. |
 | `.add <URL>`, `.playlist <playlist ID or URL>` or `.pl` | Add a YouTube video or playlist for this session. |
@@ -114,14 +119,23 @@ partial names, missing accents and common typos. For example, `.find CHVCHES`
 finds CHVRCHES and `.find peg stely dan` finds Peg by Steely Dan. You can
 combine a compact artist name with title words in either order, as in
 `.find DaftPunk Time` or `.find Time DaftPunk`. Short names and numbers use
-stricter matching. Search shows the best 100 results, five per page. Direct
+stricter matching. Search shows the best 100 results, ten per page. Direct
 `.play` and `.queue` requests keep their original matching rules.
 
-**Previous** and **Next** edit the same message for everyone. The song order
-stays fixed for that message. **Queue a song** requests the exact song shown
-and confirms it privately. Use the dropdown for search results. Typed
-`.queue N` always counts from the current rotation position. Each server keeps
-the last eight lists and searches combined interactive until the bot restarts.
+**Previous** and **Next** edit the same message for everyone. On `.list` and
+`.find` the song order stays fixed for that message. **Queue a song** requests
+the exact song shown and confirms it privately. Use the dropdown for search
+results. Typed `.queue N` always counts from the current rotation position.
+Each server keeps the last eight lists and searches combined interactive
+until the bot restarts.
+
+`.listq` is read-only and works without loading a playlist or joining voice.
+It skips the vinyl image and dropdown. Position 01 is the oldest waiting
+request. Changing pages refreshes the queue and current track. If the page
+you requested no longer exists, the bot shows the last available page.
+With ten or fewer requests, run `.listq` again to refresh the view. Only
+longer queues have page buttons. Each server remembers the last eight
+multi-page queue views separately until restart.
 
 During playback the bot edits the same player every three seconds. When a
 track starts, it reuses the player if it is still the last message in the
@@ -169,8 +183,9 @@ saving downloads or loading a whole song into memory.
   [bot.rs](src/bot.rs) to see the voice session and player updates.
 - [worker.rs](src/bot/worker.rs) handles track endings, player refreshes and
   voice controls while the server waits for media metadata.
-- [list.rs](src/bot/list.rs) builds the On Air and search embeds and routes
-  their buttons and song pickers to the server's playback worker.
+- [list.rs](src/bot/list.rs) shares the On Air layout and button handling
+  with the [request queue](src/bot/list/queue.rs) and handles song pickers
+  for the rotation and search results.
 - [search.rs](src/radio/search.rs) normalizes titles and artists and ranks
   library matches for `.find`.
 - [radio.rs](src/radio.rs) handles requests, rotation and commercials.
