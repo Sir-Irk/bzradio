@@ -2,8 +2,7 @@
 
 The Rust bot plays local audio and YouTube links in Discord voice channels.
 It uses Discord's DAVE encryption and keeps an editable player in one
-configured text channel per server. The old TypeScript files remain available
-for reference. Rust never reads the old bot's `config.json`.
+configured text channel per server.
 
 ## Run the station
 
@@ -77,7 +76,7 @@ rebuild the playlist after removing files.
 
 Set `library.youtube` to false for local-only playback. Optional `playlist`
 and `commercials` fields accept YouTube playlist IDs or HTTPS links for
-authorized material. The original IDs are in [guild.ts](guild.ts). Neither
+authorized material. The original IDs are in [`guild.ts`](https://github.com/Sir-Irk/bzradio/blob/832a6d427c80d7f9db5526444db4f2b473e01479/guild.ts). Neither
 playlist is loaded by default. YouTube availability depends on the video,
 the host network and the extractor. The bot streams through FFmpeg without
 saving downloads or loading a whole song into memory.
@@ -157,7 +156,7 @@ Then follow [main.rs](src/main.rs) from `main` to `run` to `play`.
 ## First feature — time display
 
 Start with `format_duration` in [src/display.rs](src/display.rs). It ports
-`make_duration_str` from [index.ts](index.ts#L84). The terminal diagnostic and Discord player both show elapsed and total time.
+`make_duration_str` from [`index.ts`](https://github.com/Sir-Irk/bzradio/blob/832a6d427c80d7f9db5526444db4f2b473e01479/index.ts#L84). The terminal diagnostic and Discord player both show elapsed and total time.
 The test counts encoded frames, including any final zero padding, and excludes
 the five silent packets sent at disconnect.
 
