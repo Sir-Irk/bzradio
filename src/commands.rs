@@ -1,7 +1,10 @@
 //! The command vocabulary from index.ts. Only one worker mutates a server's radio.
 use crate::{
     Result,
-    bot::{PanelUpdate, Player, Request},
+    bot::{
+        PanelUpdate, Player, Request,
+        list::{SEARCH_LIMIT, SearchKind},
+    },
     display::{format_duration, safe_text},
     media::CachePolicy,
     radio::{Selection, Track},
@@ -10,15 +13,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const HELP: &str = "**BzRadio**\n\
 `radio` start the library • `play [title or URL]` • `pause` • `leave`\n\
-`queue <title, number or URL>` • `next [count]` • `back [count]` • `shuffle` • `loop`\n\
+`queue` or `q <title, number or URL>` request a song or pick a suggestion\n\
+`next [count]` • `back [count]` • `shuffle` • `loop`\n\
 `list` browse rotation and queue a song • `listq` browse requests, oldest first (10 per page)\n\
 `find <artist or title>` fuzzy search and queue a match • `player` • `link`\n\
 `update` fetch additions • `update force` refetch both lists and apply removals\n\
 `add <URL>` • `playlist <ID or URL>` • `clearp` • `clearq`\n\
 `comrate <songs between ads, 0 disables>` • `setps <marker>` • `ping`";
 
-fn list<'a>(label: &str, tracks: impl IntoIterator<Item = &'a Track>, links: bool) -> String {
-    let mut out = format!("**{label}**");
+fn play_matches<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> String {
+    let mut out = String::from("**Matches • try an exact title**");
     let mut count = 0;
     for (i, t) in tracks.into_iter().enumerate() {
         let title = safe_text(&t.title, 120);
@@ -26,12 +30,7 @@ fn list<'a>(label: &str, tracks: impl IntoIterator<Item = &'a Track>, links: boo
             .duration
             .map(format_duration)
             .unwrap_or_else(|| "--:--".into());
-        let url = if links {
-            t.link().map(|u| format!(" <{u}>")).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let line = format!("\n{}. {title} · {time}{url}", i + 1);
+        let line = format!("\n{}. {title} · {time}", i + 1);
         if i == 25 || out.encode_utf16().count() + line.encode_utf16().count() > 1950 {
             out.push_str("\n…more results omitted");
             break;
@@ -102,12 +101,14 @@ impl Player {
         .await
     }
 
-    async fn resolve(&mut self, args: &str, queue: bool) -> Result<Track> {
+    // Only queue commands can return None after posting a picker. A suggested
+    // song is not a request until a listener chooses it.
+    async fn resolve(&mut self, args: &str, queue: bool) -> Result<Option<Track>> {
         if args.is_empty() {
             return Err("Provide a title, list number or YouTube URL.".into());
         }
         if args.contains("://") {
-            return self.video(args).await;
+            return self.video(args).await.map(Some);
         }
         if !self.radio.library_loaded() && self.radio.songs.is_empty() {
             self.load_library().await?;
@@ -117,26 +118,42 @@ impl Player {
                 .radio
                 .relative(offset, false)
                 .cloned()
+                .map(Some)
                 .ok_or_else(|| "The playlist is empty.".into());
         }
-        let matches = self.radio.request_matches(args);
-        match matches.as_slice() {
-            [t] => Ok((*t).clone()),
-            [] if queue && self.station.library.youtube => {
-                let results = self
-                    .load_media("Searching YouTube…", async |station| {
-                        station.library.search(args).await
-                    })
-                    .await?;
-                if results.len() == 1 {
-                    Ok(results[0].clone())
-                } else {
-                    Err(list("YouTube results • queue a link", &results, true).into())
-                }
-            }
-            [] => Err("No match in the playlist.".into()),
-            _ => Err(list("Matches • try an exact title", matches, false).into()),
+        let mut matches = self.radio.request_matches(args);
+        if let [track] = matches.as_slice() {
+            return Ok(Some((*track).clone()));
         }
+        if !queue {
+            return if matches.is_empty() {
+                Err("No match in the playlist.".into())
+            } else {
+                Err(play_matches(matches).into())
+            };
+        }
+
+        if matches.is_empty() {
+            matches = self.radio.find(args);
+        }
+        if !matches.is_empty() {
+            let total = matches.len();
+            let tracks = matches.into_iter().take(SEARCH_LIMIT).cloned().collect();
+            self.post_search(args, SearchKind::Library, tracks, total)
+                .await?;
+        } else if self.station.library.youtube {
+            let tracks = self
+                .load_media("Searching YouTube…", async |station| {
+                    station.library.search(args).await
+                })
+                .await?;
+            let total = tracks.len();
+            self.post_search(args, SearchKind::YouTube, tracks, total)
+                .await?;
+        } else {
+            return Err("No match in the playlist.".into());
+        }
+        Ok(None)
     }
 
     // Only these commands can overtake metadata work. Queue and playlist
@@ -236,7 +253,7 @@ impl Player {
         if req.args.is_empty() || self.start_cancelled() {
             return Ok(None);
         }
-        self.resolve(&req.args, false).await.map(Some)
+        self.resolve(&req.args, false).await
     }
 
     async fn play_request(&mut self, req: &Request) -> Result<String> {
@@ -281,7 +298,9 @@ impl Player {
         let cmd = req.command.as_str();
         let response = match cmd {
             "queue" | "q" => {
-                let track = self.resolve(args, true).await?;
+                let Some(track) = self.resolve(args, true).await? else {
+                    return Ok(String::new());
+                };
                 let title = safe_text(&track.title, 180);
                 self.radio.queue.push_back(track);
                 format!("Queued **{title}** • {} waiting", self.radio.queue.len())
@@ -373,7 +392,7 @@ mod tests {
             artist: String::new(),
             duration: None,
         };
-        let results = list("Found", std::iter::repeat_n(&track, 50), true);
+        let results = play_matches(std::iter::repeat_n(&track, 50));
         assert!(results.encode_utf16().count() <= 2000);
         assert!(results.ends_with("more results omitted"));
     }

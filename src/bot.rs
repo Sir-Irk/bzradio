@@ -1,4 +1,4 @@
-mod list;
+pub(crate) mod list;
 mod worker;
 
 use worker::{Worker, Workers};

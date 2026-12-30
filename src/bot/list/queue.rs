@@ -18,7 +18,7 @@ impl Player {
             text.push_str("The queue is empty.");
         }
         for (offset, track) in queue.range(start..end).enumerate() {
-            song_row(&mut text, start + offset, track, None);
+            song_row(&mut text, start + offset, track, None, None);
         }
         embed.description = Some(text.trim_end().into());
         let range = match total {
@@ -36,8 +36,7 @@ impl Player {
     }
 
     pub(in crate::bot) fn queue_message(&self) -> CreateMessage {
-        let Page { embed, rows } = self.queue_page(0);
-        CreateMessage::new().embeds(vec![embed]).components(rows)
+        self.queue_page(0).message()
     }
 
     pub(crate) async fn post_queue(&mut self) -> Result<()> {

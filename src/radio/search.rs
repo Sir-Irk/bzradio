@@ -1,4 +1,4 @@
-//! Ranked library search for interactive selection. Never changes the rotation.
+//! Rank library and YouTube suggestions without changing the rotation.
 use super::{Radio, Track};
 use icu_normalizer::{DecomposingNormalizer, properties::CanonicalCombiningClassMap};
 use rapidfuzz::distance::osa;
@@ -139,23 +139,28 @@ fn rank(query: &str, joined: &str, terms: &[Term], title: &str, artist: &str) ->
     })
 }
 
+fn ranker(query: &str) -> impl Fn(&str, &str) -> Option<Rank> + '_ {
+    let joined = query.replace(' ', "");
+    let multi_word = query.contains(' ');
+    let terms: Vec<_> = query
+        .split_ascii_whitespace()
+        .map(|word| Term::new(word, multi_word))
+        .collect();
+    move |title, artist| rank(query, &joined, &terms, title, artist)
+}
+
 impl Radio {
     pub fn find(&self, text: &str) -> Vec<&Track> {
         let query = fold(text);
         if query.is_empty() {
             return Vec::new();
         }
-        let joined = query.replace(' ', "");
-        let multi_word = query.contains(' ');
-        let terms: Vec<_> = query
-            .split_ascii_whitespace()
-            .map(|word| Term::new(word, multi_word))
-            .collect();
+        let score = ranker(&query);
         let mut hits = Vec::new();
         for song in &self.songs {
             let title = fold(&song.title);
             let artist = fold(&song.artist);
-            if let Some(rank) = rank(&query, &joined, &terms, &title, &artist) {
+            if let Some(rank) = score(&title, &artist) {
                 hits.push(((rank, title, artist), song));
             }
         }
@@ -167,6 +172,38 @@ impl Radio {
         hits.sort_by(|a, b| a.0.cmp(&b.0));
         hits.into_iter().map(|(_, song)| song).collect()
     }
+}
+
+// YouTube can mix music with interviews and unrelated videos using the same
+// phrase. Break ties with the provider's original order and keep alternate takes.
+pub(crate) fn rank_youtube(text: &str, tracks: &mut Vec<Track>) {
+    let mut seen = std::collections::HashSet::new();
+    tracks.retain(|track| seen.insert(track.source.clone()));
+    let query = fold(text);
+    if query.is_empty() {
+        return;
+    }
+    let score = ranker(&query);
+    tracks.sort_by_cached_key(|song| {
+        let title = fold(&song.title);
+        let artist = fold(&song.artist);
+        let relevance = score(&title, &artist);
+        let music = artist.ends_with(" topic")
+            || artist.ends_with("vevo")
+            || title.split_ascii_whitespace().any(|word| {
+                matches!(
+                    word,
+                    "music"
+                        | "lyrics"
+                        | "lyric"
+                        | "audio"
+                        | "visualizer"
+                        | "remix"
+                        | "instrumental"
+                )
+            });
+        (relevance.is_none(), relevance, !music)
+    });
 }
 
 #[cfg(test)]
@@ -200,7 +237,37 @@ mod tests {
     }
 
     #[test]
-    fn corrects_missing_extra_substituted_and_swapped_letters_only_in_find() {
+    fn rank_youtube_prefers_matching_music_and_keeps_distinct_versions() {
+        let mut tracks = station(&[
+            ("Indianapolis travel guide", "Visit"),
+            ("MR Indianapolis-North: Recruiters Listen", "Recruiters"),
+            ("Keiser B - \"Mr. Indianapolis\" (Music Video)", "Keiser B"),
+            ("Mr Indianapolis (Live)", "Keiser B - Topic"),
+            ("Unrelated official audio", "Elsewhere"),
+            ("Mr. Indianapolis", "Keiser B"),
+        ])
+        .songs;
+        for (i, track) in tracks.iter_mut().enumerate() {
+            track.source = Source::Youtube(format!("{i:011}"));
+        }
+        tracks.push(tracks[2].clone());
+        rank_youtube("mr indianapolis", &mut tracks);
+        let order: Vec<_> = tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "Mr. Indianapolis",
+                "Keiser B - \"Mr. Indianapolis\" (Music Video)",
+                "Mr Indianapolis (Live)",
+                "MR Indianapolis-North: Recruiters Listen",
+                "Unrelated official audio",
+                "Indianapolis travel guide",
+            ]
+        );
+    }
+
+    #[test]
+    fn corrects_typos_for_suggestions_without_changing_direct_matches() {
         let radio = station(&[
             ("Graffiti", "CHVRCHES"),
             ("CHVRCHES - Bury It", "Uploader"),

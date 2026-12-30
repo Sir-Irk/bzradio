@@ -3,7 +3,10 @@
 mod queue;
 
 use super::{Context, Handler, Input, MessageId, Player, Result, Track};
-use crate::display::{format_duration, safe_text};
+use crate::{
+    display::{format_duration, safe_text},
+    radio::Source,
+};
 use discordrs::{
     ApplicationId, AttachmentId, ButtonStyle, ComponentInteraction, ComponentType, FileAttachment,
     InteractionResponse, SelectOption, UploadId,
@@ -17,14 +20,22 @@ use std::fmt::Write;
 
 const PAGE_SIZE: usize = 10;
 const ROTATION_LIMIT: usize = 25;
-const SEARCH_LIMIT: usize = 100;
+pub(crate) const SEARCH_LIMIT: usize = 100;
 const HISTORY: usize = 8;
 const RECORD: &[u8] = include_bytes!("../../assets/branding/record.png");
 const EXPIRED: &str = "These results have expired. Run the command again.";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchKind {
+    Find,
+    Library,
+    YouTube,
+}
+
 struct Search {
     query: String,
     total: usize,
+    kind: SearchKind,
 }
 
 pub(super) struct Listing {
@@ -194,6 +205,14 @@ struct Page {
     rows: Vec<Component>,
 }
 
+impl Page {
+    fn message(self) -> CreateMessage {
+        CreateMessage::new()
+            .embeds(vec![self.embed])
+            .components(self.rows)
+    }
+}
+
 fn header(
     playing: Option<(&Track, bool)>,
     search: Option<&Search>,
@@ -203,7 +222,11 @@ fn header(
     embed.color = Some(0xfa532f);
     let mut text = String::new();
     if let Some(search) = search {
-        embed.author = Some(EmbedAuthor::new("🔎  SEARCH RESULTS"));
+        embed.author = Some(EmbedAuthor::new(match search.kind {
+            SearchKind::Find => "🔎  SEARCH RESULTS",
+            SearchKind::Library => "🎵  LIBRARY SUGGESTIONS",
+            SearchKind::YouTube => "▶️  YOUTUBE SUGGESTIONS",
+        }));
         embed.title = Some(format!("“{}”", markdown(&search.query, 120)));
     } else if let Some((track, paused)) = playing {
         embed.author = Some(EmbedAuthor::new(if paused {
@@ -224,7 +247,13 @@ fn header(
     (embed, text)
 }
 
-fn song_row(text: &mut String, index: usize, track: &Track, select: Option<&mut StringSelect>) {
+fn song_row(
+    text: &mut String,
+    index: usize,
+    track: &Track,
+    select: Option<&mut StringSelect>,
+    link: Option<&str>,
+) {
     let number = index + 1;
     let name = title(track);
     let time = duration(track);
@@ -232,7 +261,12 @@ fn song_row(text: &mut String, index: usize, track: &Track, select: Option<&mut 
     if !text.is_empty() {
         text.push('\n');
     }
-    writeln!(text, "`{number:02}`  **{}**  `{time}`", markdown(name, 120)).unwrap();
+    let label = markdown(name, 120);
+    if let Some(url) = link {
+        writeln!(text, "`{number:02}`  **[{label}]({url})**  `{time}`").unwrap();
+    } else {
+        writeln!(text, "`{number:02}`  **{label}**  `{time}`").unwrap();
+    }
     if !artist.is_empty() {
         writeln!(text, "　　{}", markdown(artist, 96)).unwrap();
     }
@@ -266,7 +300,10 @@ fn render(
     let mut select = StringSelect::new(format!("bz:list:queue:{page}"));
     select.placeholder = Some("Queue a song…".into());
     for (i, track) in tracks.iter().enumerate().take(end).skip(start) {
-        song_row(&mut text, i, track, Some(&mut select));
+        let link = search
+            .filter(|s| s.kind == SearchKind::YouTube)
+            .and_then(|_| track.link());
+        song_row(&mut text, i, track, Some(&mut select), link.as_deref());
     }
     embed.description = Some(text.trim_end().to_owned());
     let first = start + 1;
@@ -309,17 +346,29 @@ impl Player {
         if matches.is_empty() {
             return Err("No close matches. Try fewer words or a different artist or title.".into());
         }
+        let total = matches.len();
+        let tracks = matches.into_iter().take(SEARCH_LIMIT).cloned().collect();
+        self.post_search(query, SearchKind::Find, tracks, total)
+            .await
+    }
+
+    pub(crate) async fn post_search(
+        &mut self,
+        query: &str,
+        kind: SearchKind,
+        tracks: Vec<Track>,
+        total: usize,
+    ) -> Result<()> {
         let search = Search {
             query: query.into(),
-            total: matches.len(),
+            total,
+            kind,
         };
-        let tracks = matches.into_iter().take(SEARCH_LIMIT).cloned().collect();
         self.post_listing(tracks, Some(search)).await
     }
 
-    async fn post_listing(&mut self, tracks: Vec<Track>, search: Option<Search>) -> Result<()> {
-        let Page { mut embed, rows } =
-            render(&tracks, 0, self.list_playing(), search.as_ref()).ok_or("No tracks found.")?;
+    async fn post_with_record(&self, page: Page) -> Result<discordrs::Message> {
+        let Page { mut embed, rows } = page;
         embed.thumbnail = Some(EmbedImage::new("attachment://record.png"));
         let body = CreateMessage::new()
             .embeds(vec![embed.clone()])
@@ -339,13 +388,24 @@ impl Player {
             Ok(msg) => msg,
             Err(err) if err.discord_code() == Some(50013) => {
                 embed.thumbnail = None;
-                http.create_message(
-                    channel,
-                    &CreateMessage::new().embeds(vec![embed]).components(rows),
-                )
-                .await?
+                http.create_message(channel, &Page { embed, rows }.message())
+                    .await?
             }
             Err(err) => return Err(err.into()),
+        };
+        Ok(msg)
+    }
+
+    async fn post_listing(&mut self, tracks: Vec<Track>, search: Option<Search>) -> Result<()> {
+        let page =
+            render(&tracks, 0, self.list_playing(), search.as_ref()).ok_or("No tracks found.")?;
+        let msg = if search.as_ref().is_some_and(|s| s.kind != SearchKind::Find) {
+            self.ctx
+                .http
+                .create_message(self.station.channel, &page.message())
+                .await?
+        } else {
+            self.post_with_record(page).await?
         };
         self.lists.push_front(Listing {
             message: msg.id,
@@ -390,13 +450,28 @@ impl Player {
                 edit.embeds(vec![embed])
             }
             Action::Queue(index) => {
-                let selected = listing()?.tracks.get(index).ok_or(EXPIRED)?;
-                let track = self
-                    .radio
-                    .songs
-                    .iter()
-                    .find(|t| t.source == selected.source)
-                    .ok_or("That track is no longer in rotation. Open a fresh list.")?;
+                let list = listing()?;
+                let selected = list.tracks.get(index).ok_or(EXPIRED)?;
+                // Only YouTube suggestions can queue outside the rotation.
+                // The click selects a stored result by index, never by URL.
+                let track = if list
+                    .search
+                    .as_ref()
+                    .is_some_and(|s| s.kind == SearchKind::YouTube)
+                {
+                    if !self.station.library.youtube
+                        || !matches!(selected.source, Source::Youtube(_))
+                    {
+                        return Err(EXPIRED.into());
+                    }
+                    selected
+                } else {
+                    self.radio
+                        .songs
+                        .iter()
+                        .find(|t| t.source == selected.source)
+                        .ok_or("That track is no longer in rotation. Open a fresh list.")?
+                };
                 self.radio.queue.push_back(track.clone());
                 return Ok(Some(format!(
                     "Queued **{}** • {} waiting",
@@ -453,7 +528,6 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::radio::Source;
     use std::time::Duration;
 
     pub(super) fn track(index: usize) -> Track {
@@ -463,6 +537,102 @@ mod tests {
             artist: "DJ".into(),
             duration: Some(Duration::from_secs(83)),
         }
+    }
+
+    fn video(index: usize) -> Track {
+        Track {
+            source: Source::Youtube(format!("{index:011}")),
+            ..track(index)
+        }
+    }
+
+    #[test]
+    fn youtube_suggestions_link_titles_and_offer_the_same_numbered_choices() -> Result<()> {
+        let mut tracks: Vec<_> = (1..=10).map(video).collect();
+        tracks[0].title = "DJ - [live](url) **@everyone**\n🎧".repeat(20);
+        tracks[0].duration = None;
+        let search = Search {
+            query: "mr indianapolis".into(),
+            total: tracks.len(),
+            kind: SearchKind::YouTube,
+        };
+        let message = render(&tracks, 0, Some((&track(0), false)), Some(&search))
+            .unwrap()
+            .message();
+        message.validate()?;
+        let json = serde_json::to_value(message)?;
+        let embed = &json["embeds"][0];
+        assert_eq!(embed["author"]["name"], "▶️  YOUTUBE SUGGESTIONS");
+        assert_eq!(embed["title"], "“mr indianapolis”");
+        assert!(embed.get("thumbnail").is_none() && json.get("attachments").is_none());
+        let text = embed["description"].as_str().unwrap();
+        assert!(!text.contains("@everyone") && text.contains(r"\[live\]"));
+        assert!(text.contains("`--:--`"));
+        assert_eq!(
+            text.matches("](https://www.youtube.com/watch?v=").count(),
+            10
+        );
+        assert!(
+            text.contains(
+                "`10`  **[Song 10](https://www.youtube.com/watch?v=00000000010)**  `01:23`"
+            )
+        );
+        assert_eq!(json["components"].as_array().unwrap().len(), 1);
+        let select = &json["components"][0]["components"][0];
+        let option = &select["options"][9];
+        assert_eq!(option["label"], "10  ·  Song 10");
+        assert_eq!(option["description"], "01:23  ·  DJ");
+        assert_eq!(
+            parse_action(
+                ComponentType::STRING_SELECT,
+                select["custom_id"].as_str().unwrap(),
+                &[option["value"].as_str().unwrap().into()]
+            ),
+            Some(Action::Queue(9))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_youtube_suggestions_can_queue_a_stored_video_outside_rotation() -> Result<()> {
+        let mut player = player()?;
+        player.station.library.youtube = true;
+        let id = "84".parse()?;
+        player.lists.push_front(Listing {
+            message: id,
+            tracks: vec![video(1), video(2), track(3)],
+            search: Some(Search {
+                query: "test".into(),
+                total: 3,
+                kind: SearchKind::YouTube,
+            }),
+            thumbnail: None,
+            record: None,
+        });
+        player.radio.add(vec![track(99)]);
+        player.radio.queue.push_back(track(0));
+        let reply = player.apply_list(id, Action::Queue(1)).await?.unwrap();
+        assert!(reply.contains("Song 2") && reply.contains("2 waiting"));
+        assert_eq!(player.radio.queue[0].source, track(0).source);
+        assert_eq!(player.radio.queue[1].source, video(2).source);
+        assert_eq!(player.radio.songs.len(), 1);
+        for bad_index in [2, 3] {
+            assert!(
+                player
+                    .apply_list(id, Action::Queue(bad_index))
+                    .await
+                    .is_err()
+            );
+        }
+        player.station.library.youtube = false;
+        assert!(player.apply_list(id, Action::Queue(0)).await.is_err());
+        player.station.library.youtube = true;
+        for kind in [SearchKind::Library, SearchKind::Find] {
+            player.lists[0].search.as_mut().unwrap().kind = kind;
+            assert!(player.apply_list(id, Action::Queue(0)).await.is_err());
+        }
+        assert_eq!(player.radio.queue.len(), 2);
+        Ok(())
     }
 
     #[test]
@@ -536,6 +706,7 @@ mod tests {
         let search = Search {
             query: "CHVCHES".into(),
             total: tracks.len(),
+            kind: SearchKind::Find,
         };
         let last = render(&tracks, 3, Some((&track(0), false)), Some(&search)).unwrap();
         let msg = CreateMessage::new()
@@ -578,6 +749,7 @@ mod tests {
         let mut search = Search {
             query: "**@everyone**\n🦴".repeat(50),
             total: 1,
+            kind: SearchKind::Find,
         };
         let one = render(&[track(1)], 0, None, Some(&search)).unwrap();
         let title = one.embed.title.as_deref().unwrap();
@@ -644,6 +816,7 @@ mod tests {
         let search = Search {
             query: "ten".into(),
             total: 10,
+            kind: SearchKind::Find,
         };
         for header in [None, Some(&search)] {
             let page = render(&songs, 0, Some((&song, false)), header).unwrap();

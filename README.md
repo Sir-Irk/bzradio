@@ -92,7 +92,7 @@ lookup cannot bring the bot back into voice.
 | `.radio` | Start continuous rotation. Shuffle when loading the station for the first time. Play waiting requests before rotation songs. |
 | `.pause` or `.stop` | Pause in place, as in the TypeScript bot. |
 | `.leave` or `.disconnect` | Stop playback and wait for Discord to confirm the disconnect. Retry if confirmation fails. |
-| `.queue <title, number or URL>` or `.q` | Append a request. Numbers use the offsets from `.list`. Unmatched titles can search YouTube when enabled. |
+| `.queue <title, number or URL>` or `.q` | Queue a direct match or choose a suggestion from the dropdown. Numbers use the offsets from `.list`. |
 | `.next [N]` or `.n`, `.back [N]` or `.b` | Skip or jump through the playlist. Plain next consumes a queued request first. |
 | `.loop`, `.shuffle` | Toggle repeat or randomize the playlist while retaining the current song. |
 | `.list` | Browse up to 25 rotation songs in the On Air embed, ten per page. Pick a song from the dropdown to queue it. |
@@ -119,15 +119,25 @@ partial names, missing accents and common typos. For example, `.find CHVCHES`
 finds CHVRCHES and `.find peg stely dan` finds Peg by Steely Dan. You can
 combine a compact artist name with title words in either order, as in
 `.find DaftPunk Time` or `.find Time DaftPunk`. Short names and numbers use
-stricter matching. Search shows the best 100 results, ten per page. Direct
-`.play` and `.queue` requests keep their original matching rules.
+stricter matching. Search shows the best 100 results, ten per page.
 
-**Previous** and **Next** edit the same message for everyone. On `.list` and
-`.find` the song order stays fixed for that message. **Queue a song** requests
-the exact song shown and confirms it privately. Use the dropdown for search
-results. Typed `.queue N` always counts from the current rotation position.
-Each server keeps the last eight lists and searches combined interactive
-until the bot restarts.
+`.q` queues a YouTube link, a rotation number or one unambiguous library match
+immediately. For multiple matches it shows up to 100 choices, ten per page.
+If there is no direct match, it tries the same fuzzy library search as `.find`.
+When that also comes up empty and YouTube is enabled, it searches YouTube for
+music, removes duplicate video IDs and ranks up to ten suggestions by title,
+artist and music clues such as “Official Audio”.
+
+For example, try `.q mr indianapolis`. Click a YouTube title to open the video
+or use **Queue a song** to request it. Even a single fuzzy or YouTube search
+result waits for your selection. A selected video joins the request queue
+without being added to the rotation.
+
+**Previous** and **Next** edit the same message for everyone. On `.list`,
+`.find` and `.q` the song order stays fixed for that message. The dropdown
+queues the exact song shown and confirms it privately. Typed `.q N` always
+counts from the current rotation position. Each server keeps the last eight
+lists, searches and suggestion messages interactive until the bot restarts.
 
 `.listq` is read-only and works without loading a playlist or joining voice.
 It skips the vinyl image and dropdown. Position 01 is the oldest waiting

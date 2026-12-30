@@ -273,8 +273,17 @@ impl Library {
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<Track>> {
-        let videos = self.fetch(&format!("ytsearch10:{query}"), false).await?;
-        Ok(videos.into_iter().map(Video::into_track).collect())
+        let mut target = format!("ytsearch10:{query}");
+        if !query
+            .split_whitespace()
+            .any(|word| word.eq_ignore_ascii_case("music"))
+        {
+            target.push_str(" music");
+        }
+        let videos = self.fetch(&target, false).await?;
+        let mut tracks = videos.into_iter().map(Video::into_track).collect();
+        crate::radio::rank_youtube(query, &mut tracks);
+        Ok(tracks)
     }
 
     pub async fn load(

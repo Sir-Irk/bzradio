@@ -1,5 +1,6 @@
 //! Playlist decisions live here, independent of Discord, file I/O and timers.
 mod search;
+pub(crate) use search::rank_youtube;
 
 use rand::seq::SliceRandom;
 use std::{
