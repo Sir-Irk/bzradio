@@ -1,3 +1,11 @@
 build/
 config.json
 node_modules/
+
+/target/
+/.discord-token
+/.env
+/voice-test.wav
+/radio.json
+/library/
+/.yt-dlp/

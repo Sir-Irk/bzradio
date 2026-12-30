@@ -1,0 +1,16 @@
+{
+  "prefix": ".",
+  "stations": [
+    {
+      "guild": "123456789012345678",
+      "channel": "234567890123456789",
+      "library": {
+        "directory": "library",
+        "youtube": true,
+        "playlist": null,
+        "commercials": null
+      },
+      "commercial_interval": 1
+    }
+  ]
+}
