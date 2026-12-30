@@ -4,7 +4,30 @@ The Rust bot plays local audio and YouTube links in Discord voice channels.
 It uses Discord's DAVE encryption and keeps an editable player in one
 configured text channel per server.
 
-## Run the station
+## Start the station
+
+On a configured Linux server, run this from the Git checkout:
+
+```sh
+./run.sh
+```
+
+The script fast-forwards `main` from `origin/main`, builds the release binary
+with the locked dependencies and starts the bot in the foreground. Wait for
+`Ready as` before sending commands. Press Ctrl+C to stop. The bot gives all
+stations up to 15 seconds to remove loading messages, mark players stopped
+and leave voice. Run the same command again to update and restart. Use
+`./run.sh --mentions` if another bot owns the command prefix.
+
+The launcher checks for another instance in this checkout. It stops on
+update or build errors, uncommitted edits to tracked files, or local commits
+missing from GitHub. Keep server settings in the ignored files below. Builds
+default to two parallel jobs. Use `CARGO_BUILD_JOBS=1 ./run.sh` on a small server.
+
+## First-time setup
+
+Clone the repository with Git using an account that can fetch from GitHub.
+The launcher uses Bash, `flock` (util-linux) and `pgrep` (procps).
 
 1. Install Rust 1.88 or newer, Cargo, a C compiler, CMake, FFmpeg and ffprobe.
    For YouTube, install a current [yt-dlp](https://github.com/yt-dlp/yt-dlp)
@@ -20,6 +43,7 @@ configured text channel per server.
    enable **Bot → Privileged Gateway Intents → Message Content Intent** for
    prefix commands. Grant View Channel, Send Messages and Embed Links in the
    command channel and View Channel, Connect and Speak in voice.
+   Grant Attach Files in the command channel for the record thumbnail on `.list`.
 3. Keep the bot token alone in `.discord-token` with permissions `0600`.
    Copy [radio.example.json](radio.example.json) to `radio.json` if you
    don't already have a config. Replace the server and command channel IDs.
@@ -27,43 +51,77 @@ configured text channel per server.
 4. Put audio you have permission to play directly in `library/`. Put optional
    station spots in `library/commercials/`. Accepted extensions are MP3,
    FLAC, Ogg, Opus, WAV, AAC, M4A, WebM and MP4. The scanner reads title and
-   artist tags and falls back to the filename. Chat cannot supply a file path.
+   artist tags from the container, then the first audio stream, regardless
+   of tag capitalization. Missing titles use the filename. Chat cannot supply
+   a file path.
+
+Optional local checks before starting the station:
 
 ```sh
 cargo test --locked
 cargo run --locked -- check
-cargo run --locked -- serve
 ```
 
-While another bot owns the prefix, use `cargo run --locked -- serve --mentions`.
-This only accepts direct mentions such as `@bz radio 2 help`. Select the actual
-bot in Discord's mention picker. Run one instance per token. Press Ctrl+C to
-stop the foreground process.
+In mention mode, use direct mentions such as `@bz radio 2 help`. Select the
+actual bot in Discord's mention picker. Run one instance per token.
 
 ## Commands
 
-Join a regular voice channel, then use the configured text channel. Try
-`.play Voice test` with the sample installed on this machine. Playback follows
-the caller into voice. For a running player, join its channel to pause, resume,
-skip or disconnect.
+Join a regular voice channel, then use `.radio` in the configured text channel.
+If loading a playlist, looking up a track or joining voice takes over a second,
+the bot posts a temporary status with the server's `:loading:` emoji (or ⏳).
+It deletes that message when the operation finishes, even if it fails.
+The progress bar shows the same emoji while a track loads, then switches to
+▶︎ during playback or ⏸︎ when paused.
+For a running player, join its channel to pause, resume, skip or disconnect.
+
+Songs keep advancing during library scans, playlist updates and track lookups.
+You can still pause, resume with `.play`, skip or leave. Queue and playlist
+edits wait their turn. Leaving cancels pending playback starts, so a slow
+lookup cannot bring the bot back into voice.
 
 | Command | Behavior |
 | --- | --- |
 | `.play <title or YouTube URL>` or `.p` | Play immediately. A single request ends after queued requests unless radio or repeat is active. |
 | `.play` | Resume, start the request queue, or start the loaded library. |
-| `.radio` | Start continuous rotation. Shuffle on first load. |
+| `.radio` | Start continuous rotation. Shuffle when loading the station for the first time. Play waiting requests before rotation songs. |
 | `.pause` or `.stop` | Pause in place, as in the TypeScript bot. |
-| `.leave` or `.disconnect` | Stop and leave voice. |
+| `.leave` or `.disconnect` | Stop playback and wait for Discord to confirm the disconnect. Retry if confirmation fails. |
 | `.queue <title, number or URL>` or `.q` | Append a request. Numbers use the offsets from `.list`. Unmatched titles can search YouTube when enabled. |
 | `.next [N]` or `.n`, `.back [N]` or `.b` | Skip or jump through the playlist. Plain next consumes a queued request first. |
 | `.loop`, `.shuffle` | Toggle repeat or randomize the playlist while retaining the current song. |
-| `.find <query>`, `.list`, `.listp`, `.listq` | Search the loaded playlist by title or artist, or show upcoming, previous or queued tracks. |
-| `.update` | Scan the configured library and add new tracks without starting playback. |
+| `.list` | Browse up to 25 rotation songs in the On Air embed, five per page. Pick a song from the dropdown to queue it. |
+| `.find <query>` | Search the music library by artist and title, then queue a result from the dropdown. |
+| `.listq` | Show queued requests in playback order. |
+| `.update` | Rescan local files, fetch both configured YouTube lists and add new songs to the current rotation. |
+| `.update force` | Fetch both lists from scratch and rebuild the rotation, including title changes and removals. |
 | `.add <URL>`, `.playlist <playlist ID or URL>` or `.pl` | Add a YouTube video or playlist for this session. |
 | `.clear`, `.clearp`, `.clearq` | Show clearing options, clear the playlist or clear requests. Files are never deleted. |
-| `.comrate N` | Insert a shuffled commercial after N rotation songs. Zero disables commercials. |
+| `.comrate N` | Insert a shuffled commercial after N rotation songs. A song counts once it sends audio, even if skipped later. Zero disables commercials. |
 | `.player`, `.link`, `.setps <symbol>` or `.setprogsymbol` | Repost the player, show the public link or change the marker. |
 | `.help`, `.ping` | Show commands or report message latency. |
+
+Using `.queue`, `.add` or `.playlist` before the first `.radio` keeps your
+requests and session additions alongside the configured songs and commercials.
+Use `.play` to start just the queue from idle.
+
+If no playlist is loaded, `.list` and `.find` load and shuffle the library
+without joining voice. During playback the `.list` header shows the current
+track when you open the list or change pages.
+
+`.find` ranks exact titles and artists first. It accepts reordered words,
+partial names, missing accents and common typos. For example, `.find CHVCHES`
+finds CHVRCHES and `.find peg stely dan` finds Peg by Steely Dan. You can
+combine a compact artist name with title words in either order, as in
+`.find DaftPunk Time` or `.find Time DaftPunk`. Short names and numbers use
+stricter matching. Search shows the best 100 results, five per page. Direct
+`.play` and `.queue` requests keep their original matching rules.
+
+**Previous** and **Next** edit the same message for everyone. The song order
+stays fixed for that message. **Queue a song** requests the exact song shown
+and confirms it privately. Use the dropdown for search results. Typed
+`.queue N` always counts from the current rotation position. Each server keeps
+the last eight lists and searches combined interactive until the bot restarts.
 
 During playback the bot edits the same player every three seconds. When a
 track starts, it reuses the player if it is still the last message in the
@@ -71,8 +129,32 @@ channel. If newer messages are below it, the bot posts a fresh player at the
 bottom and marks the old one as previously played. The 40-position bar clamps
 at the last position. Unknown durations display `--:--`. Requests, shuffle
 order, loop mode and command changes live in memory. The library and config
-survive a restart. `.update` adds new items. Use `.clearp` then `.update` to
-rebuild the playlist after removing files.
+survive a restart.
+
+## Playlist cache
+
+The first library load saves the configured YouTube music and commercial
+listings together in `.playlist-cache/`, one file per server. Later loads,
+including after a restart or `.clearp`, reuse the saved metadata until you
+update it. Changing either playlist ID or losing the cache triggers a fresh
+fetch. Local files are scanned separately. Audio, stream URLs, queued requests
+and session additions from `.add` or `.playlist` are never cached.
+
+The first load after upgrading from a v1 cache fetches both configured lists
+again. Older files lack the information needed to exclude private videos.
+The new v2 cache omits those entries and leaves the old files untouched.
+
+After editing a playlist on YouTube, use **`.update force`**. This refreshes
+the disk cache and replaces the configured tracks in memory. The current track
+can finish, and requests and session additions stay in place. Plain `.update`
+also refreshes the cache and commercials, but only adds songs to the running
+rotation. A confirmed empty playlist clears its saved entries. If either
+fetch fails or returns incomplete metadata, the bot keeps the previous lists.
+
+For a server without a running bot, `cargo run --locked -- check` can prepare
+the cache before the first request. Use `cargo run --locked -- check --force`
+to rebuild it from the terminal. The terminal command does not change an
+already running player's in-memory rotation.
 
 Set `library.youtube` to false for local-only playback. Optional `playlist`
 and `commercials` fields accept YouTube playlist IDs or HTTPS links for
@@ -85,6 +167,12 @@ saving downloads or loading a whole song into memory.
 
 - [commands.rs](src/commands.rs) handles commands. Follow `play` into
   [bot.rs](src/bot.rs) to see the voice session and player updates.
+- [worker.rs](src/bot/worker.rs) handles track endings, player refreshes and
+  voice controls while the server waits for media metadata.
+- [list.rs](src/bot/list.rs) builds the On Air and search embeds and routes
+  their buttons and song pickers to the server's playback worker.
+- [search.rs](src/radio/search.rs) normalizes titles and artists and ranks
+  library matches for `.find`.
 - [radio.rs](src/radio.rs) handles requests, rotation and commercials.
   A Rust `VecDeque` handles the queue operations you might implement with
   a ring buffer in C. An `Option<usize>` represents an unset cursor without

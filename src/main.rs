@@ -31,7 +31,10 @@ impl EventHandler for Bot {
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["check"] {
-        return bot::check().await;
+        return bot::check(media::CachePolicy::PreferCache).await;
+    }
+    if args == ["check", "--force"] {
+        return bot::check(media::CachePolicy::Fetch).await;
     }
     // The TypeScript bot and its credentials are independent.
     let token = fs::read_to_string(".discord-token").map_err(|_| "cannot read .discord-token")?;
@@ -43,7 +46,7 @@ async fn main() -> Result<()> {
     }
     let [server, channel, path] = args.as_slice() else {
         return Err(
-            "usage: bzradio check | serve [--mentions] | SERVER_ID VOICE_CHANNEL_ID CLIP.wav"
+            "usage: bzradio check [--force] | serve [--mentions] | SERVER_ID VOICE_CHANNEL_ID CLIP.wav"
                 .into(),
         );
     };

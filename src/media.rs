@@ -4,7 +4,7 @@ use crate::{
     Result,
     radio::{Source, Track},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -13,6 +13,9 @@ use std::{
 };
 use tokio::{process::Command, time::timeout};
 use url::Url;
+
+mod cache;
+pub use cache::CachePolicy;
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -24,13 +27,29 @@ pub struct Library {
     pub commercials: Option<String>,
 }
 
-#[derive(Deserialize)]
+// Only these metadata fields can reach the cache. Never store stream URLs or file paths.
+#[derive(Deserialize, Serialize)]
 struct Video {
     id: String,
     title: String,
     channel: Option<String>,
     uploader: Option<String>,
     duration: Option<f64>,
+}
+
+impl Video {
+    fn valid(&self) -> bool {
+        valid_video_id(&self.id) && !self.title.trim().is_empty()
+    }
+
+    fn into_track(self) -> Track {
+        Track {
+            source: Source::Youtube(self.id),
+            title: self.title,
+            artist: self.channel.or(self.uploader).unwrap_or_default(),
+            duration: self.duration.and_then(length),
+        }
+    }
 }
 
 fn length(seconds: f64) -> Option<Duration> {
@@ -42,6 +61,10 @@ fn length(seconds: f64) -> Option<Duration> {
 fn valid_id(id: &str) -> bool {
     id.bytes()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn valid_video_id(id: &str) -> bool {
+    id.len() == 11 && valid_id(id)
 }
 
 fn youtube_url(text: &str, playlist: bool) -> Result<String> {
@@ -132,8 +155,75 @@ pub fn youtube_problem(stderr: &[u8]) -> &'static str {
     }
 }
 
+fn parse_entry(row: serde_json::Value) -> Result<Option<Video>> {
+    // Flat playlists can give private videos a nonempty placeholder title.
+    // Count the row for completeness but never put it in rotation or the cache.
+    let unavailable = row["availability"] == "private"
+        || row.get("title").is_some_and(serde_json::Value::is_null);
+    if unavailable && row["id"].as_str().is_some_and(valid_video_id) {
+        return Ok(None);
+    }
+    let video: Video =
+        serde_json::from_value(row).map_err(|_| "Invalid YouTube metadata. Try again.")?;
+    if !video.valid() {
+        return Err("Invalid YouTube entry. Try again.".into());
+    }
+    Ok(Some(video))
+}
+
+fn parse_playlist(output: &[u8]) -> Result<Vec<Video>> {
+    #[derive(Deserialize)]
+    struct Playlist {
+        #[serde(rename = "_type")]
+        kind: String,
+        playlist_count: usize,
+        entries: Vec<serde_json::Value>,
+    }
+
+    let list: Playlist = serde_json::from_slice(output)
+        .map_err(|_| "Incomplete YouTube playlist metadata. Try again.")?;
+    // Require a matching count even when the extractor reports zero entries.
+    if list.kind != "playlist" || list.playlist_count != list.entries.len() {
+        return Err("YouTube returned an incomplete playlist. Try again.".into());
+    }
+    list.entries
+        .into_iter()
+        .filter_map(|entry| parse_entry(entry).transpose())
+        .collect()
+}
+
+fn parse_videos(output: &[u8]) -> Result<Vec<Video>> {
+    let mut videos = Vec::new();
+    let mut rows = 0;
+    let mut expected = None;
+    for line in output
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let row: serde_json::Value =
+            serde_json::from_slice(line).map_err(|_| "Incomplete YouTube metadata. Try again.")?;
+        rows += 1;
+        if let Some(count) = row["playlist_count"].as_u64() {
+            if expected.is_some_and(|previous| previous != count) {
+                return Err("The playlist length changed during the fetch. Try again.".into());
+            }
+            expected = Some(count);
+        }
+        if let Some(video) = parse_entry(row)? {
+            videos.push(video);
+        }
+    }
+    if expected.is_some_and(|count| rows != count) {
+        return Err("YouTube returned an incomplete playlist. Try again.".into());
+    }
+    if videos.is_empty() {
+        return Err("No accessible YouTube tracks found.".into());
+    }
+    Ok(videos)
+}
+
 impl Library {
-    async fn fetch(&self, target: String) -> Result<Vec<Track>> {
+    async fn fetch(&self, target: &str, playlist: bool) -> Result<Vec<Video>> {
         if !self.youtube {
             return Err("YouTube is disabled for this station.".into());
         }
@@ -143,60 +233,61 @@ impl Library {
                 .args([
                     "--flat-playlist",
                     "--skip-download",
-                    "--dump-json",
+                    // Per-video output cannot distinguish an empty list from a
+                    // silent extractor. Ask for playlist-level metadata too.
+                    if playlist {
+                        "--dump-single-json"
+                    } else {
+                        "--dump-json"
+                    },
                     "--",
-                    &target,
+                    target,
                 ])
                 .output(),
         )
         .await
         .map_err(|_| "YouTube metadata timed out.")?
         .map_err(|_| "Could not start yt-dlp.")?;
-        let tracks: Vec<_> = output
-            .stdout
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Video>(line).ok())
-            .filter(|v| valid_id(&v.id) && v.id.len() == 11)
-            .map(|v| Track {
-                source: Source::Youtube(v.id),
-                title: v.title,
-                artist: v.channel.or(v.uploader).unwrap_or_default(),
-                duration: v.duration.and_then(length),
-            })
-            .collect();
-        if tracks.is_empty() && !output.status.success() {
+        if !output.status.success() {
             return Err(youtube_problem(&output.stderr).into());
         }
-        if tracks.is_empty() {
-            return Err("No accessible YouTube tracks found.".into());
+        if playlist {
+            parse_playlist(&output.stdout)
+        } else {
+            parse_videos(&output.stdout)
         }
-        Ok(tracks)
     }
 
     pub async fn video(&self, url: &str) -> Result<Track> {
-        self.fetch(youtube_url(url, false)?)
+        self.fetch(&youtube_url(url, false)?, false)
             .await?
             .into_iter()
             .next()
+            .map(Video::into_track)
             .ok_or_else(|| "No video found.".into())
     }
 
     pub async fn playlist(&self, url: &str) -> Result<Vec<Track>> {
-        self.fetch(youtube_url(url, true)?).await
+        let videos = self.fetch(&youtube_url(url, true)?, true).await?;
+        Ok(videos.into_iter().map(Video::into_track).collect())
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<Track>> {
-        self.fetch(format!("ytsearch10:{query}")).await
+        let videos = self.fetch(&format!("ytsearch10:{query}"), false).await?;
+        Ok(videos.into_iter().map(Video::into_track).collect())
     }
 
-    pub async fn load(&self) -> Result<(Vec<Track>, Vec<Track>)> {
+    pub async fn load(
+        &self,
+        cache_file: &Path,
+        policy: CachePolicy,
+    ) -> Result<(Vec<Track>, Vec<Track>)> {
         let mut songs = scan(&self.directory).await?;
         let mut spots = scan(&self.directory.join("commercials")).await?;
-        if let Some(url) = &self.playlist {
-            songs.extend(self.playlist(url).await?);
-        }
-        if let Some(url) = &self.commercials {
-            spots.extend(self.playlist(url).await?);
+        if self.playlist.is_some() || self.commercials.is_some() {
+            let lists = self.configured_playlists(cache_file, policy).await?;
+            songs.extend(lists.songs.into_iter().map(Video::into_track));
+            spots.extend(lists.spots.into_iter().map(Video::into_track));
         }
         Ok((songs, spots))
     }
@@ -241,7 +332,7 @@ async fn scan(dir: &Path) -> Result<Vec<Track>> {
                     "-select_streams",
                     "a:0",
                     "-show_entries",
-                    "stream=index:format=duration:format_tags=artist,title",
+                    "stream=index:stream_tags=artist,title:format=duration:format_tags=artist,title",
                     "-of",
                     "json",
                 ])
@@ -255,31 +346,136 @@ async fn scan(dir: &Path) -> Result<Vec<Track>> {
             continue;
         }
         let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        if info["streams"][0].is_null() {
-            continue;
+        if let Some(track) = local_track(path, &info) {
+            tracks.push(track);
         }
-        let format = &info["format"];
-        let tags = &format["tags"];
-        let title = tags["title"]
-            .as_str()
-            .or_else(|| path.file_stem()?.to_str())
-            .unwrap_or("Untitled");
-        tracks.push(Track {
-            title: title.into(),
-            artist: tags["artist"].as_str().unwrap_or_default().into(),
-            duration: format["duration"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .and_then(length),
-            source: Source::File(path),
-        });
     }
     Ok(tracks)
+}
+
+fn tag<'a>(tags: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    tags.as_object()?.iter().find_map(|(key, value)| {
+        let text = value.as_str()?.trim();
+        (key.eq_ignore_ascii_case(name) && !text.is_empty()).then_some(text)
+    })
+}
+
+fn local_track(path: PathBuf, info: &serde_json::Value) -> Option<Track> {
+    let audio = info["streams"].get(0)?.as_object()?;
+    let format = &info["format"];
+    // Keep container tags when present. Ogg and Opus usually put them on
+    // the audio stream, and some containers preserve uppercase tag names.
+    let metadata =
+        |name: &str| tag(&format["tags"], name).or_else(|| tag(audio.get("tags")?, name));
+    let title = metadata("title")
+        .or_else(|| path.file_stem()?.to_str())
+        .unwrap_or("Untitled");
+    Some(Track {
+        title: title.into(),
+        artist: metadata("artist").unwrap_or_default().into(),
+        duration: format["duration"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .and_then(length),
+        source: Source::File(path),
+    })
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use crate::radio::Radio;
+    use serde_json::json;
+
+    #[test]
+    fn stream_and_container_tags_are_searchable() {
+        let opus = json!({
+            "streams": [{"tags": {"TITLE": "Road Trip", "ArTiSt": "First Artist"}}],
+            "format": {"duration": "1.25"}
+        });
+        let webm = json!({
+            "streams": [{"tags": {"title": "Backup Title", "artist": "Stream Artist"}}],
+            "format": {"tags": {"title": "Nightfall", "ARTIST": "Second Artist"}}
+        });
+        let mut radio = Radio::default();
+        radio.add(vec![
+            local_track("a.opus".into(), &opus).unwrap(),
+            local_track("b.webm".into(), &webm).unwrap(),
+        ]);
+        for (title, artist) in [
+            ("Road Trip", "First Artist"),
+            ("Nightfall", "Second Artist"),
+        ] {
+            assert_eq!(radio.find(title)[0].artist, artist);
+            assert_eq!(radio.find(artist)[0].title, title);
+            assert_eq!(radio.request_matches(artist)[0].title, title);
+        }
+        assert_eq!(radio.songs[0].duration, Some(Duration::from_millis(1250)));
+    }
+
+    #[test]
+    fn blank_tags_fall_back_per_field_and_missing_audio_is_skipped() {
+        let mut info = json!({
+            "streams": [{"tags": {"title": "  Stream Title  "}}],
+            "format": {"tags": {"title": "  ", "artist": "Container Artist"}}
+        });
+        let song = local_track("song.ogg".into(), &info).unwrap();
+        assert_eq!(song.title, "Stream Title");
+        assert_eq!(song.artist, "Container Artist");
+        info["streams"][0]["tags"]["title"] = json!("");
+        assert_eq!(local_track("song.ogg".into(), &info).unwrap().title, "song");
+        info["streams"] = json!([]);
+        assert!(local_track("video.mp4".into(), &info).is_none());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_video_and_search_exclude_private_entries() {
+        let public = r#"{"id":"abcdefghijk","title":"Song"}"#;
+        let private = r#"{"id":"01234567890","title":"Hidden","availability":"private"}"#;
+        assert_eq!(parse_videos(public.as_bytes()).unwrap()[0].title, "Song");
+        assert!(parse_videos(private.as_bytes()).is_err());
+        let results = format!("{private}\n{public}");
+        let videos = parse_videos(results.as_bytes()).unwrap();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].title, "Song");
+    }
+
+    #[test]
+    fn playlist_rejects_incomplete_or_invalid_rows() {
+        for bad in [
+            r#"{"_type":"playlist","playlist_count":2,"entries":[{"id":"abcdefghijk","title":"Song"}]}"#,
+            r#"{"_type":"playlist","playlist_count":1,"entries":[{"id":"abcdefghijk"}]}"#,
+            r#"{"_type":"playlist","playlist_count":1,"entries":[{"id":"bad","availability":"private"}]}"#,
+            r#"{"_type":"video","playlist_count":0,"entries":[]}"#,
+        ] {
+            assert!(parse_playlist(bad.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn playlist_counts_unavailable_rows_but_rejects_partial_results() {
+        let first = r#"{"id":"abcdefghijk","title":"Song","playlist_count":2}"#;
+        let complete = format!(
+            "{first}\n{}",
+            r#"{"id":"01234567890","title":null,"playlist_count":2}"#
+        );
+        assert_eq!(parse_videos(complete.as_bytes()).unwrap().len(), 1);
+        for bad in [
+            "",
+            first,
+            "{}",
+            &format!("{first}\n{{"),
+            &format!("{first}\nnull"),
+        ] {
+            assert!(parse_videos(bad.as_bytes()).is_err());
+        }
+    }
+
     #[test]
     fn source_errors_do_not_expose_temporary_links() {
         assert_eq!(

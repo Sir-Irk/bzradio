@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 200 200" width="200" height="200">
+  <title>The Bone Zone Radio vinyl record</title>
+  <defs>
+    <linearGradient id="vinyl" x1="0" y1=".3" x2="1" y2=".7">
+      <stop stop-color="#101011"/><stop offset=".25" stop-color="#414145"/>
+      <stop offset=".46" stop-color="#131316"/><stop offset=".62" stop-color="#121215"/>
+      <stop offset=".77" stop-color="#3a3a3f"/><stop offset="1" stop-color="#0d0d0e"/>
+    </linearGradient>
+    <clipPath id="label"><circle cx="100" cy="100" r="42"/></clipPath>
+  </defs>
+  <circle cx="100" cy="100" r="98" fill="url(#vinyl)" stroke="#0a0a0b" stroke-width="3"/>
+  <g fill="none" stroke="#ffffff" stroke-opacity=".12" stroke-width="1.4">
+    <circle cx="100" cy="100" r="95"/>
+    <circle cx="100" cy="100" r="88"/>
+    <circle cx="100" cy="100" r="85"/>
+    <circle cx="100" cy="100" r="79"/>
+    <circle cx="100" cy="100" r="71"/>
+    <circle cx="100" cy="100" r="68"/>
+    <circle cx="100" cy="100" r="61"/>
+    <circle cx="100" cy="100" r="53"/>
+  </g>
+  <circle cx="100" cy="100" r="47" fill="#fa532f"/>
+  <image xlink:href="bzradio-avatar.png" x="58" y="58" width="84" height="84" clip-path="url(#label)"/>
+</svg>

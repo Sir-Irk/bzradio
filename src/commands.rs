@@ -3,15 +3,18 @@ use crate::{
     Result,
     bot::{PanelUpdate, Player, Request},
     display::{format_duration, safe_text},
-    radio::Track,
+    media::CachePolicy,
+    radio::{Selection, Track},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HELP: &str = "**BzRadio**\n\
 `radio` start the library • `play [title or URL]` • `pause` • `leave`\n\
 `queue <title, number or URL>` • `next [count]` • `back [count]` • `shuffle` • `loop`\n\
-`find <text>` • `list` • `listp` • `listq` • `player` • `link`\n\
-`update` rescan library • `add <URL>` • `playlist <ID or URL>` • `clearp` • `clearq`\n\
+`list` browse rotation and queue a song • `listq` show queued requests\n\
+`find <artist or title>` fuzzy search and queue a match • `player` • `link`\n\
+`update` fetch additions • `update force` refetch both lists and apply removals\n\
+`add <URL>` • `playlist <ID or URL>` • `clearp` • `clearq`\n\
 `comrate <songs between ads, 0 disables>` • `setps <marker>` • `ping`";
 
 fn list<'a>(label: &str, tracks: impl IntoIterator<Item = &'a Track>, links: bool) -> String {
@@ -48,12 +51,55 @@ fn number(s: &str) -> Result<usize> {
         .map_err(|_| "Use a nonnegative whole number.".into())
 }
 
+impl Request {
+    pub(crate) fn starts_playback(&self) -> bool {
+        matches!(self.command.as_str(), "play" | "p" | "radio")
+    }
+}
+
 impl Player {
-    async fn refresh(&mut self) -> Result<usize> {
-        let (songs, spots) = self.station.library.load().await?;
-        let added = self.radio.add(songs);
+    async fn load_library(&mut self) -> Result<()> {
+        let (songs, spots) = self
+            .load_media("Loading the playlist…", async |station| {
+                station.load(CachePolicy::PreferCache).await
+            })
+            .await?;
+        self.radio.add(songs);
         self.radio.set_commercials(spots);
-        Ok(added)
+        Ok(())
+    }
+
+    async fn update(&mut self, args: &str) -> Result<String> {
+        let replace = match args.to_ascii_lowercase().as_str() {
+            "" => false,
+            "force" | "--force" => true,
+            _ => return Err("Use update or update force.".into()),
+        };
+        let (songs, spots) = self
+            .load_media("Refreshing the playlists…", async |station| {
+                station.load(CachePolicy::Fetch).await
+            })
+            .await
+            .map_err(|err| format!("Update failed. Kept the previous playlists. {err}"))?;
+        let summary = if replace {
+            self.radio.replace_library(songs);
+            "Rebuilt the playlist.".to_owned()
+        } else {
+            format!("Added {} tracks.", self.radio.add(songs))
+        };
+        self.radio.set_commercials(spots);
+        Ok(format!(
+            "{summary} {} songs and {} commercials loaded.",
+            self.radio.songs.len(),
+            self.radio.commercials.len()
+        ))
+    }
+
+    async fn video(&mut self, url: &str) -> Result<Track> {
+        self.load_media("Looking up the track…", async |station| {
+            station.library.video(url).await
+        })
+        .await
     }
 
     async fn resolve(&mut self, args: &str, queue: bool) -> Result<Track> {
@@ -61,10 +107,10 @@ impl Player {
             return Err("Provide a title, list number or YouTube URL.".into());
         }
         if args.contains("://") {
-            return self.station.library.video(args).await;
+            return self.video(args).await;
         }
-        if self.radio.songs.is_empty() {
-            self.refresh().await?;
+        if !self.radio.library_loaded() && self.radio.songs.is_empty() {
+            self.load_library().await?;
         }
         if queue && let Ok(offset) = args.parse::<usize>() {
             return self
@@ -73,11 +119,15 @@ impl Player {
                 .cloned()
                 .ok_or_else(|| "The playlist is empty.".into());
         }
-        let matches = self.radio.matches(args, true);
+        let matches = self.radio.request_matches(args);
         match matches.as_slice() {
             [t] => Ok((*t).clone()),
             [] if queue && self.station.library.youtube => {
-                let results = self.station.library.search(args).await?;
+                let results = self
+                    .load_media("Searching YouTube…", async |station| {
+                        station.library.search(args).await
+                    })
+                    .await?;
                 if results.len() == 1 {
                     Ok(results[0].clone())
                 } else {
@@ -89,7 +139,9 @@ impl Player {
         }
     }
 
-    pub async fn command(&mut self, req: Request) -> Result<String> {
+    // Only these commands can overtake metadata work. Queue and playlist
+    // changes keep their arrival order, including selections from the UI.
+    pub(crate) async fn control(&mut self, req: &Request) -> Result<Option<String>> {
         let args = req.args.as_str();
         let cmd = req.command.as_str();
         let response = match cmd {
@@ -101,47 +153,16 @@ impl Player {
                     now.saturating_sub(req.id.timestamp() as u128)
                 )
             }
-            "radio" | "play" | "p" => {
-                let channel = self.user_channel(req.user).await?;
-                if args.is_empty() && self.playing() {
-                    if cmd == "radio" {
-                        if self.radio.songs.is_empty() {
-                            self.refresh().await?;
-                        }
-                        self.radio.continuous = true;
-                    }
-                    self.pause(false);
-                    return Ok("Playing.".into());
-                }
-                let selected = if args.is_empty() {
-                    if self.radio.songs.is_empty() && self.radio.queue.is_empty() {
-                        self.refresh().await?;
-                        if cmd == "radio" {
-                            self.radio.shuffle();
-                        }
-                    }
-                    if self.radio.songs.is_empty() && self.radio.queue.is_empty() {
-                        return Err(
-                            "The library is empty. Add local audio or play a YouTube link.".into(),
-                        );
-                    }
-                    None
-                } else {
-                    Some(self.resolve(args, false).await?)
-                };
-                self.join(channel).await?;
-                if cmd == "radio" || (args.is_empty() && self.radio.queue.is_empty()) {
-                    self.radio.continuous = true;
-                }
-                let track = selected
-                    .or_else(|| self.radio.advance(true))
-                    .ok_or("No track available.")?;
-                self.start(track).await;
-                String::new()
+            "play" | "p" if args.is_empty() && self.playing() => {
+                self.user_channel(req.user).await?;
+                self.cancel_starts();
+                self.pause(false);
+                "Playing.".into()
             }
             "pause" | "stop" => {
                 self.user_channel(req.user).await?;
                 if self.pause(true) {
+                    self.cancel_starts();
                     "Paused. Use play to resume.".into()
                 } else {
                     "Nothing playing.".into()
@@ -149,8 +170,12 @@ impl Player {
             }
             "leave" | "disconnect" => {
                 self.user_channel(req.user).await?;
-                self.leave().await;
-                "Left voice.".into()
+                self.cancel_starts();
+                if self.leave().await? {
+                    "Left voice.".into()
+                } else {
+                    "Already disconnected from voice.".into()
+                }
             }
             "next" | "n" | "back" | "b" => {
                 if !self.playing() {
@@ -164,14 +189,10 @@ impl Player {
                     self.radio
                         .jump(if args.is_empty() { 1 } else { number(args)? }, back)
                 };
-                self.start(track.ok_or("No more tracks.")?).await;
+                let track = track.ok_or("No more tracks.")?;
+                self.cancel_starts();
+                self.start(track).await;
                 String::new()
-            }
-            "queue" | "q" => {
-                let track = self.resolve(args, true).await?;
-                let title = safe_text(&track.title, 180);
-                self.radio.queue.push_back(track);
-                format!("Queued **{title}** • {} waiting", self.radio.queue.len())
             }
             "loop" => {
                 self.radio.looping = !self.radio.looping;
@@ -179,6 +200,91 @@ impl Player {
                     "Repeat is {}.",
                     if self.radio.looping { "on" } else { "off" }
                 )
+            }
+            "link" => self
+                .radio
+                .last
+                .as_ref()
+                .and_then(Track::link)
+                .unwrap_or_else(|| "No public link for this track.".into()),
+            "player" => {
+                if !self.playing() {
+                    return Err("Nothing playing.".into());
+                }
+                self.show(PanelUpdate::Repost).await;
+                String::new()
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(response))
+    }
+
+    // Decide before touching voice. Only .radio always needs the configured
+    // rotation, even with a queued URL, session tracks or a playing request.
+    pub(crate) async fn prepare_start(&mut self, req: &Request) -> Result<Option<Track>> {
+        let radio = req.command == "radio";
+        let plain_start = req.args.is_empty()
+            && !self.playing()
+            && self.radio.songs.is_empty()
+            && self.radio.queue.is_empty();
+        if (radio && !self.radio.library_loaded()) || plain_start {
+            self.load_library().await?;
+            if radio {
+                self.radio.shuffle();
+            }
+        }
+        if req.args.is_empty() || self.start_cancelled() {
+            return Ok(None);
+        }
+        self.resolve(&req.args, false).await.map(Some)
+    }
+
+    async fn play_request(&mut self, req: &Request) -> Result<String> {
+        let channel = self.user_channel(req.user).await?;
+        let radio = req.command == "radio";
+        self.begin_start();
+        let selected = self.prepare_start(req).await?;
+        if self.start_cancelled() {
+            return Ok(String::new());
+        }
+        if self.start_waited() && self.user_channel(req.user).await? != channel {
+            return Err("Voice channel changed. Request playback again.".into());
+        }
+        if selected.is_none() && self.playing() {
+            self.radio.continuous |= radio;
+            self.pause(false);
+            return Ok("Playing.".into());
+        }
+        if selected.is_none() && self.radio.songs.is_empty() && self.radio.queue.is_empty() {
+            return Err("The library is empty. Add local audio or play a YouTube link.".into());
+        }
+        self.join(channel).await?;
+        if radio || (selected.is_none() && self.radio.queue.is_empty()) {
+            self.radio.continuous = true;
+        }
+        let track = selected
+            .map(Selection::Request)
+            .or_else(|| self.radio.advance(true))
+            .ok_or("No track available.")?;
+        self.start(track).await;
+        Ok(String::new())
+    }
+
+    pub async fn command(&mut self, req: Request) -> Result<String> {
+        if req.starts_playback() {
+            return self.play_request(&req).await;
+        }
+        if let Some(reply) = self.control(&req).await? {
+            return Ok(reply);
+        }
+        let args = req.args.as_str();
+        let cmd = req.command.as_str();
+        let response = match cmd {
+            "queue" | "q" => {
+                let track = self.resolve(args, true).await?;
+                let title = safe_text(&track.title, 180);
+                self.radio.queue.push_back(track);
+                format!("Queued **{title}** • {} waiting", self.radio.queue.len())
             }
             "shuffle" => {
                 if self.radio.songs.is_empty() {
@@ -195,25 +301,20 @@ impl Player {
                 self.marker = args.into();
                 "Updated progress marker.".into()
             }
-            "link" => self
-                .radio
-                .last
-                .as_ref()
-                .and_then(Track::link)
-                .unwrap_or_else(|| "No public link for this track.".into()),
-            "find" => {
-                if args.is_empty() {
+            "find" | "list" => {
+                if cmd == "find" && !args.chars().any(char::is_alphanumeric) {
                     return Err("Provide a title or artist.".into());
                 }
-                list("Matches", self.radio.matches(args, false), false)
-            }
-            "list" | "listp" => {
-                let back = cmd == "listp";
-                list(
-                    if back { "Previous songs" } else { "Next songs" },
-                    (1..=self.radio.songs.len()).filter_map(|i| self.radio.relative(i, back)),
-                    false,
-                )
+                if self.radio.songs.is_empty() {
+                    self.load_library().await?;
+                    self.radio.shuffle();
+                }
+                if cmd == "find" {
+                    self.post_find(args).await?;
+                } else {
+                    self.post_list().await?;
+                }
+                String::new()
             }
             "listq" => list(
                 &format!("{} queued", self.radio.queue.len()),
@@ -230,25 +331,22 @@ impl Player {
                 "Playlist cleared.".into()
             }
             "add" => {
-                let track = self.station.library.video(args).await?;
-                if self.radio.add(vec![track]) == 1 {
+                let track = self.video(args).await?;
+                if self.radio.add_session(vec![track]) == 1 {
                     "Added to the playlist.".into()
                 } else {
                     "Already in the playlist.".into()
                 }
             }
             "pl" | "playlist" => {
-                let tracks = self.station.library.playlist(args).await?;
-                format!("Added {} tracks.", self.radio.add(tracks))
+                let tracks = self
+                    .load_media("Loading the playlist…", async |station| {
+                        station.library.playlist(args).await
+                    })
+                    .await?;
+                format!("Added {} tracks.", self.radio.add_session(tracks))
             }
-            "update" => {
-                let added = self.refresh().await?;
-                format!(
-                    "Added {added} tracks. {} songs and {} commercials loaded.",
-                    self.radio.songs.len(),
-                    self.radio.commercials.len()
-                )
-            }
+            "update" => self.update(args).await?,
             "comrate" => {
                 let n = number(args)?;
                 self.radio.set_rate(n);
@@ -257,13 +355,6 @@ impl Player {
                 } else {
                     format!("One commercial every {n} songs.")
                 }
-            }
-            "player" => {
-                if !self.playing() {
-                    return Err("Nothing playing.".into());
-                }
-                self.show(PanelUpdate::Repost).await;
-                String::new()
             }
             _ => "Unknown command. Try help.".into(),
         };

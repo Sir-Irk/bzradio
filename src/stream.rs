@@ -294,7 +294,11 @@ mod tests {
             playlist: None,
             commercials: None,
         };
-        let (songs, spots) = library.load().await?;
+        let cache = dir.path().join("cache.json");
+        let (songs, spots) = library
+            .load(&cache, media::CachePolicy::PreferCache)
+            .await?;
+        assert!(!cache.exists());
         assert_eq!(songs.len(), 1);
         assert!(spots.is_empty());
         let mut stream = Stream::open(&songs[0])?;

@@ -1,18 +1,25 @@
+mod list;
+mod worker;
+
+use worker::{Worker, Workers};
+
 use crate::{
     Result,
     display::{format_duration, progress_bar, safe_text},
-    media::Library,
-    radio::{Radio, Source, Track},
+    media::{CachePolicy, Library},
+    radio::{Radio, Selection, Source, Track},
     stream, wait_for_state,
 };
 use discordrs::{
-    AllowedMentions, ChannelId, Client, Context, CreateMessage, EventHandler, GuildId, Message,
-    MessageId, ReadyPayload, UserId, VoiceConnectionStatus, VoiceRuntimeHandle, gateway_intents,
+    AllowedMentions, ChannelId, Client, Context, CreateMessage, Emoji, EventHandler, GuildId,
+    Interaction, Message, MessageId, ReadyPayload, UserId, VoiceConnectionStatus,
+    VoiceRuntimeHandle, VoiceState, gateway_intents,
+    model::GuildCreatePayload,
     request::{EditMessage, Embed, EmbedFooter, EmbedImage},
 };
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     fs,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -37,6 +44,33 @@ pub struct Station {
     pub channel: ChannelId,
     pub library: Library,
     pub commercial_interval: usize,
+    // Discord supplies the server's emojis at login. Share the result with its worker.
+    #[serde(skip)]
+    loading_emoji: Arc<OnceLock<String>>,
+    // Shared with the gateway handler. A voice server going offline can
+    // stop the audio runtime without removing the bot from the channel.
+    #[serde(skip)]
+    presence: watch::Sender<Presence>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Presence {
+    #[default]
+    Disconnected,
+    Joining,
+    Joined(ChannelId),
+}
+
+fn loading_emoji(emojis: &[Emoji]) -> Option<String> {
+    let emoji = emojis
+        .iter()
+        .find(|e| e.name.as_deref() == Some("loading") && e.id.is_some())?;
+    let prefix = if emoji.animated == Some(true) {
+        "a"
+    } else {
+        ""
+    };
+    Some(format!("<{prefix}:loading:{}>", emoji.id?))
 }
 
 fn config() -> Result<Config> {
@@ -55,9 +89,56 @@ fn config() -> Result<Config> {
     Ok(config)
 }
 
-pub async fn check() -> Result<()> {
+impl Station {
+    async fn disconnect(
+        &self,
+        request: impl Future<Output = std::result::Result<(), discordrs::DiscordError>>,
+    ) -> Result<bool> {
+        let mut state = self.presence.subscribe();
+        if *state.borrow() == Presence::Disconnected {
+            return Ok(false);
+        }
+        request.await.map_err(|err| {
+            eprintln!(
+                "Could not request voice disconnect in {}: {err}",
+                self.guild
+            );
+            "Playback stopped, but the disconnect request failed. Try leave again."
+        })?;
+        let left = state.wait_for(|s| *s == Presence::Disconnected);
+        if !matches!(time::timeout(Duration::from_secs(3), left).await, Ok(Ok(_))) {
+            return Err(
+                "Playback stopped, but Discord did not confirm the disconnect. Try leave again."
+                    .into(),
+            );
+        }
+        Ok(true)
+    }
+
+    fn loading_symbol(&self) -> &str {
+        self.loading_emoji.get().map_or("⏳", String::as_str)
+    }
+
+    fn playback_label(&self, elapsed: Duration, paused: bool) -> &str {
+        // U+FE0E requests text presentation for the playback symbols.
+        if paused {
+            "⏸\u{fe0e}"
+        } else if elapsed.is_zero() {
+            self.loading_symbol()
+        } else {
+            "▶\u{fe0e}"
+        }
+    }
+
+    pub async fn load(&self, policy: CachePolicy) -> Result<(Vec<Track>, Vec<Track>)> {
+        let cache = format!(".playlist-cache/v2-{}.json", self.guild);
+        self.library.load(cache.as_ref(), policy).await
+    }
+}
+
+pub async fn check(policy: CachePolicy) -> Result<()> {
     for station in config()?.stations {
-        let (tracks, ads) = station.library.load().await?;
+        let (tracks, ads) = station.load(policy).await?;
         println!(
             "Server {} • channel {} • {} tracks • {} commercials",
             station.guild,
@@ -76,7 +157,12 @@ struct Handler {
     config: Config,
     me: OnceLock<UserId>,
     mentions_only: bool,
-    workers: Mutex<HashMap<GuildId, mpsc::Sender<Request>>>,
+    workers: Arc<Mutex<Workers>>,
+}
+
+enum Input {
+    Command(Request),
+    List(list::Control),
 }
 
 pub struct Request {
@@ -113,6 +199,56 @@ fn parse(
 }
 
 impl EventHandler for Handler {
+    async fn voice_state_update(&self, _: Context, state: &VoiceState) {
+        if let (Some(&me), Some(guild)) = (self.me.get(), state.guild_id)
+            && state.user_id == Some(me)
+            && let Some(station) = self.config.stations.iter().find(|s| s.guild == guild)
+        {
+            station.presence.send_replace(
+                state
+                    .channel_id
+                    .map_or(Presence::Disconnected, Presence::Joined),
+            );
+        }
+    }
+
+    async fn interaction_create(&self, ctx: Context, event: &Interaction) {
+        if let Interaction::Component(click) = event {
+            self.list_click(&ctx, click).await;
+        }
+    }
+
+    async fn guild_create(&self, ctx: Context, payload: &GuildCreatePayload) {
+        let Some(guild) = payload.available() else {
+            return;
+        };
+        let Some(station) = self.config.stations.iter().find(|s| s.guild == guild.id()) else {
+            return;
+        };
+        if let Some(symbol) = loading_emoji(&guild.emojis)
+            && station.loading_emoji.set(symbol.clone()).is_ok()
+        {
+            println!("Server {} • loading emoji {symbol}", station.guild);
+        }
+        // Login and reconnect snapshots can be the only evidence that we
+        // were already in voice or that a previous leave succeeded.
+        if let Some(&me) = self.me.get() {
+            let channel = guild
+                .voice_states
+                .iter()
+                .find(|s| s.user_id == Some(me))
+                .and_then(|s| s.channel_id);
+            if let Some(channel) = channel {
+                station.presence.send_replace(Presence::Joined(channel));
+            } else if matches!(*station.presence.borrow(), Presence::Joined(_)) {
+                // Forget the old local session. A pending join can still be
+                // awaiting its first voice update, so leave Joining alone.
+                ctx.disconnect_voice(station.guild).await;
+                station.presence.send_replace(Presence::Disconnected);
+            }
+        }
+    }
+
     async fn ready(&self, _: Context, ready: &ReadyPayload) {
         let _ = self.me.set(ready.user.id);
         let mode = if self.mentions_only {
@@ -152,16 +288,15 @@ impl EventHandler for Handler {
             args,
         };
         let mut workers = self.workers.lock().await;
-        let tx = workers.entry(guild).or_insert_with(|| {
-            let (tx, rx) = mpsc::channel(32);
-            let player = Player::new(ctx, me, station.clone());
-            tokio::spawn(player.run(rx));
-            tx
-        });
-        if let Err(err) = tx.try_send(request) {
+        let Some(tx) = workers.sender(&ctx, me, station) else {
+            return;
+        };
+        if let Err(err) = tx.try_send(Input::Command(request)) {
             eprintln!("Command dropped in {guild}: {err}");
-            if tx.is_closed() {
-                workers.remove(&guild);
+            drop(workers);
+            let busy = CreateMessage::new().content("The player is busy. Try again shortly.");
+            if let Err(err) = ctx.http.create_message(station.channel, &busy).await {
+                eprintln!("Could not send busy response: {err}");
             }
         }
     }
@@ -175,19 +310,27 @@ pub async fn serve(token: &str, mentions_only: bool) -> Result<()> {
     if !mentions_only {
         intents |= gateway_intents::MESSAGE_CONTENT;
     }
+    let workers = Arc::new(Mutex::new(Workers::default()));
     let client = Client::builder(token, intents)
         .default_allowed_mentions(AllowedMentions::default())
         .event_handler(Handler {
             config,
             me: OnceLock::new(),
             mentions_only,
-            workers: Mutex::default(),
+            workers: workers.clone(),
         });
-    tokio::select! {
-        result = client.start() => result?,
-        result = tokio::signal::ctrl_c() => result?,
-    }
-    Ok(())
+    // Keep the gateway servicing voice updates while all stations leave.
+    let mut gateway = tokio::spawn(client.start());
+    let result: Result<()> = tokio::select! {
+        stopped = &mut gateway => match stopped {
+            Ok(result) => result.map_err(Into::into),
+            Err(err) => Err(err.into()),
+        },
+        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+    };
+    Workers::shutdown(&workers).await;
+    gateway.abort();
+    result
 }
 
 struct Playback {
@@ -215,18 +358,29 @@ pub struct Player {
     pub radio: Radio,
     pub marker: String,
     me: UserId,
+    worker: Worker,
+    shutdown: watch::Sender<bool>,
     voice: Option<(ChannelId, Arc<VoiceRuntimeHandle>)>,
     active: Option<Playback>,
     panel: Option<MessageId>,
+    lists: VecDeque<list::Listing>,
     failed: usize,
     stopped_at: Duration,
 }
 
 impl Player {
-    fn new(ctx: Context, me: UserId, station: Station) -> Self {
+    fn new(
+        ctx: Context,
+        me: UserId,
+        station: Station,
+        shutdown: watch::Sender<bool>,
+    ) -> (Self, mpsc::Sender<Input>) {
         let mut radio = Radio::default();
         radio.set_rate(station.commercial_interval);
-        Self {
+        let (worker, tx) = Worker::new();
+        let player = Self {
+            worker,
+            shutdown,
             ctx,
             station,
             radio,
@@ -235,9 +389,11 @@ impl Player {
             voice: None,
             active: None,
             panel: None,
+            lists: VecDeque::new(),
             failed: 0,
             stopped_at: Duration::ZERO,
-        }
+        };
+        (player, tx)
     }
 
     pub async fn reply(&self, text: &str) {
@@ -250,6 +406,66 @@ impl Player {
         {
             eprintln!("Could not send reply: {err}");
         }
+    }
+
+    /// Only show a temporary message when the work takes a noticeable amount of time.
+    async fn while_loading<T>(
+        ctx: &Context,
+        station: &Station,
+        label: &str,
+        shutdown: watch::Receiver<bool>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let http = &ctx.http;
+        let channel = station.channel;
+        let post = async {
+            let emoji = station.loading_symbol();
+            let body = CreateMessage::new().content(format!("{emoji} {label}"));
+            match http.create_message(channel, &body).await {
+                Ok(message) => Some(message.id),
+                Err(err) => {
+                    eprintln!("Could not post loading message: {err}");
+                    None
+                }
+            }
+        };
+        let remove = async |id| {
+            if let Err(err) = http.delete_message(channel, id).await
+                && err.discord_code() != Some(10008)
+            {
+                eprintln!("Could not remove loading message: {err}");
+            }
+        };
+        Self::with_notice(shutdown, work, post, remove).await
+    }
+
+    async fn with_notice<T>(
+        mut shutdown: watch::Receiver<bool>,
+        work: impl Future<Output = Result<T>>,
+        post: impl Future<Output = Option<MessageId>>,
+        remove: impl AsyncFnOnce(MessageId),
+    ) -> Result<T> {
+        // Cancel only the lookup or voice handshake. If the status POST is
+        // in flight, still collect its ID and finish the matching DELETE.
+        let work = async {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => Err("Player stopped.".into()),
+                result = work => result,
+            }
+        };
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            result = &mut work => return result,
+            _ = time::sleep(Duration::from_secs(1)) => {}
+        }
+
+        let (result, sent) = tokio::join!(work, post);
+        if let Some(id) = sent {
+            remove(id).await;
+        }
+        result
     }
 
     pub fn playing(&self) -> bool {
@@ -273,21 +489,43 @@ impl Player {
             .ok()
             .and_then(|s| s.channel_id)
             .ok_or("Join a voice channel first.")?;
-        if let Some((current, _)) = &self.voice
-            && *current != channel
-        {
+        let current = match *self.station.presence.borrow() {
+            Presence::Joined(current) => Some(current),
+            _ => self.voice.as_ref().map(|(id, _)| *id),
+        };
+        if current.is_some_and(|current| current != channel) {
             return Err("Join the bot’s voice channel to control playback.".into());
         }
         Ok(channel)
     }
 
     pub async fn join(&mut self, channel: ChannelId) -> Result<()> {
+        if *self.shutdown.borrow() {
+            return Err("Player stopped.".into());
+        }
         if self.voice.is_some() {
             return Ok(());
         }
         let guild = self.station.guild;
-        self.ctx.join_voice(guild, channel, false, true).await?;
-        let connect = async {
+        // A previous leave may have closed the runtime but failed to leave
+        // Discord. Don't reuse the old session as a new join confirmation.
+        if matches!(*self.station.presence.borrow(), Presence::Joined(_)) {
+            return Err("Still connected to voice. Use leave before starting again.".into());
+        }
+        let previous = self.station.presence.send_replace(Presence::Joining);
+        if let Err(err) = self.ctx.join_voice(guild, channel, false, true).await {
+            self.station.presence.send_if_modified(|state| {
+                if *state != Presence::Joining {
+                    return false;
+                }
+                *state = previous;
+                true
+            });
+            return Err(err.into());
+        }
+        // The voice handshake is large. Keep it off the worker stack so
+        // every command doesn't reserve that space, including offline ones.
+        let connect = Box::pin(async {
             if wait_for_state(&self.ctx, guild, VoiceConnectionStatus::Connected).await? != channel
             {
                 return Err("Unexpected voice channel.".into());
@@ -305,17 +543,26 @@ impl Player {
                 voice.dave_status().protocol_version
             );
             Ok(voice)
-        };
-        let result: Result<_> = time::timeout(Duration::from_secs(25), connect)
-            .await
-            .unwrap_or_else(|_| Err("Voice connection timed out.".into()));
+        });
+        let result: Result<_> = Self::while_loading(
+            &self.ctx,
+            &self.station,
+            "Joining voice…",
+            self.shutdown.subscribe(),
+            async {
+                time::timeout(Duration::from_secs(25), connect)
+                    .await
+                    .map_err(|_| "Voice connection timed out.")?
+            },
+        )
+        .await;
         match result {
             Ok(voice) => {
                 self.voice = Some((channel, Arc::new(voice)));
                 Ok(())
             }
             Err(err) => {
-                let _ = self.ctx.leave_voice(guild, false, true).await;
+                self.leave_quietly().await;
                 Err(err)
             }
         }
@@ -323,32 +570,39 @@ impl Player {
 
     async fn stop_track(&mut self) {
         if let Some(mut active) = self.active.take() {
-            self.stopped_at = *active.position.borrow();
             active.task.abort();
             let _ = (&mut active.task).await;
+            self.stopped_at = *active.position.borrow();
+            self.radio.finish(self.stopped_at);
             if let Some((_, voice)) = &self.voice {
                 let _ = stream::silence(voice).await;
             }
         }
     }
 
-    pub async fn leave(&mut self) {
-        self.stop_track().await;
-        if let Some((_, voice)) = self.voice.take() {
-            if let Ok(voice) = Arc::try_unwrap(voice) {
-                let _ = time::timeout(Duration::from_secs(3), voice.close()).await;
-            }
-            let _ = self.ctx.leave_voice(self.station.guild, false, true).await;
-            let _ = time::timeout(
-                Duration::from_secs(3),
-                wait_for_state(
-                    &self.ctx,
-                    self.station.guild,
-                    VoiceConnectionStatus::Disconnected,
-                ),
-            )
-            .await;
+    async fn leave_quietly(&mut self) {
+        if let Err(err) = self.leave().await {
+            eprintln!("Voice cleanup in {}: {err}", self.station.guild);
         }
+    }
+
+    pub async fn leave(&mut self) -> Result<bool> {
+        self.stop_track().await;
+        if let Some((_, voice)) = self.voice.take()
+            && let Ok(voice) = Arc::try_unwrap(voice)
+        {
+            match time::timeout(Duration::from_secs(3), voice.close()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => eprintln!("Voice runtime close failed: {err}"),
+                Err(_) => eprintln!("Voice runtime close timed out"),
+            }
+        }
+        // Closing the audio runtime consumes it. Keep the gateway state
+        // until a bot voice update confirms the leave, even across retries.
+        let result = self
+            .station
+            .disconnect(self.ctx.leave_voice(self.station.guild, false, true))
+            .await;
         self.failed = 0;
         self.radio.continuous = false;
         self.radio.looping = false;
@@ -356,27 +610,26 @@ impl Player {
             self.show(PanelUpdate::Refresh).await;
         }
         self.panel = None;
+        result
     }
 
-    pub async fn start(&mut self, track: Track) {
+    pub async fn start(&mut self, selection: Selection) {
         self.stop_track().await;
+        if *self.shutdown.borrow() {
+            return;
+        }
         let Some((_, voice)) = &self.voice else {
             return;
         };
+        let track = self.radio.begin(selection);
         let (pause, paused) = watch::channel(false);
         let (position_tx, position) = watch::channel(Duration::ZERO);
-        let task = tokio::spawn(stream::play(
-            Arc::clone(voice),
-            track.clone(),
-            paused,
-            position_tx,
-        ));
+        let task = tokio::spawn(stream::play(Arc::clone(voice), track, paused, position_tx));
         self.active = Some(Playback {
             task,
             pause,
             position,
         });
-        self.radio.last = Some(track);
         self.show(PanelUpdate::TrackStart).await;
     }
 
@@ -408,25 +661,16 @@ impl Player {
         let (state, elapsed) = match &self.active {
             Some(active) => {
                 let t = *active.position.borrow();
-                (
-                    if *active.pause.borrow() {
-                        "Paused"
-                    } else if t.is_zero() {
-                        "Loading"
-                    } else {
-                        "Playing"
-                    },
-                    t,
-                )
+                (self.station.playback_label(t, *active.pause.borrow()), t)
             }
-            None => ("Stopped", self.stopped_at),
+            None => ("**Stopped**", self.stopped_at),
         };
         let total = track
             .duration
             .map(format_duration)
             .unwrap_or_else(|| "--:--".into());
         let bar = progress_bar(elapsed, track.duration.unwrap_or_default(), &self.marker);
-        let content = format!("**{state}**  {bar}  {} / {total}", format_duration(elapsed));
+        let content = format!("{state}  {bar}  {} / {total}", format_duration(elapsed));
         let title = safe_text(&track.title, 220);
         let next = self
             .active
@@ -488,20 +732,25 @@ impl Player {
     async fn finished(&mut self, outcome: Result<()>) {
         if let Some(active) = self.active.take() {
             self.stopped_at = *active.position.borrow();
+            self.radio.finish(self.stopped_at);
         }
         if let Err(err) = outcome {
             eprintln!("Playback failed: {err}");
             self.failed += 1;
+            let disconnected = self.voice.as_ref().is_none_or(|(_, v)| !v.is_playable());
             if self.failed >= 3
                 || (!self.radio.continuous && self.radio.queue.is_empty())
-                || self.voice.as_ref().is_none_or(|(_, v)| !v.is_playable())
+                || disconnected
             {
+                if disconnected {
+                    self.cancel_starts();
+                }
                 let message = err.downcast_ref::<stream::PlaybackError>().map_or(
                     "Playback stopped. Check the source and voice connection.",
                     |e| e.0,
                 );
                 self.reply(message).await;
-                self.leave().await;
+                self.leave_quietly().await;
                 return;
             }
             if self.failed == 1 {
@@ -512,42 +761,8 @@ impl Player {
         }
         if let Some(next) = self.radio.advance(self.failed > 0) {
             self.start(next).await;
-        } else {
-            self.leave().await;
-        }
-    }
-
-    async fn run(mut self, mut requests: mpsc::Receiver<Request>) {
-        let mut update = time::interval(Duration::from_secs(3));
-        update.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                msg = requests.recv() => {
-                    let Some(req) = msg else {self.leave().await;break};
-                    match self.command(req).await {
-                        Ok(text) if !text.is_empty() => self.reply(&text).await,
-                        Err(err) => {
-                            let text=err.to_string();
-                            if err.is::<discordrs::DiscordError>() {
-                                eprintln!("Discord command error: {err}");
-                                self.reply("Discord could not complete that command. Check permissions.").await;
-                            } else { self.reply(&text).await; }
-                        }
-                        _=>{}
-                    }
-                }
-                done = async { (&mut self.active.as_mut().unwrap().task).await }, if self.active.is_some() => {
-                    self.finished(done.unwrap_or_else(|_|Err("Audio task stopped.".into()))).await;
-                }
-                _ = update.tick() => {
-                    if let Some((channel,_))=&self.voice {
-                        let connected = self.ctx.voice().read().await.connection(self.station.guild)
-                            .is_some_and(|s|s.status==VoiceConnectionStatus::Connected && s.channel_id==*channel);
-                        if !connected {self.leave().await;}
-                        else if self.active.is_some() && self.panel.is_some() { self.show(PanelUpdate::Refresh).await; }
-                    }
-                }
-            }
+        } else if !self.pending_queue() {
+            self.leave_quietly().await;
         }
     }
 }
@@ -555,6 +770,39 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_symbol_uses_the_servers_custom_emoji() {
+        let id = "936525608404545566".parse().unwrap();
+        let other = Emoji::custom("playing", id, true);
+        assert_eq!(loading_emoji(&[]), None);
+        assert_eq!(loading_emoji(&[other.clone()]), None);
+        assert_eq!(
+            loading_emoji(&[other, Emoji::custom("loading", id, true)]).as_deref(),
+            Some("<a:loading:936525608404545566>")
+        );
+        assert_eq!(
+            loading_emoji(&[Emoji::custom("loading", id, false)]).as_deref(),
+            Some("<:loading:936525608404545566>")
+        );
+    }
+
+    #[test]
+    fn playback_label_switches_from_loading_to_play_after_the_first_frame() -> Result<()> {
+        let config: Config = serde_json::from_str(include_str!("../radio.example.json"))?;
+        let station = &config.stations[0];
+        let emoji = "<a:loading:936525608404545566>";
+        let first_frame = Duration::from_millis(20);
+        assert_eq!(station.playback_label(Duration::ZERO, false), "⏳");
+        station.loading_emoji.set(emoji.into()).unwrap();
+        assert_eq!(station.playback_label(Duration::ZERO, false), emoji);
+        assert_eq!(station.playback_label(first_frame, false), "▶\u{fe0e}");
+        for elapsed in [Duration::ZERO, first_frame] {
+            assert_eq!(station.playback_label(elapsed, true), "⏸\u{fe0e}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn prefix_and_mention_routes_are_distinct() {
         let bot = "42".parse().unwrap();
@@ -578,13 +826,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_leave_cleans_up_and_can_retry_without_a_runtime() -> Result<()> {
+        let config: Config = serde_json::from_str(include_str!("../radio.example.json"))?;
+        let station = config.stations[0].clone();
+        let me = "42".parse()?;
+        let handler = Handler {
+            config,
+            me: OnceLock::from(me),
+            mentions_only: false,
+            workers: Default::default(),
+        };
+        let http = Client::builder("test", gateway_intents::GUILDS).rest_only();
+        let ctx = Context::new(http, Default::default());
+        let (mut player, _tx) = Player::new(ctx.clone(), me, station.clone(), Default::default());
+        let update = |user_id, channel_id| VoiceState {
+            guild_id: Some(station.guild),
+            user_id: Some(user_id),
+            channel_id,
+            ..Default::default()
+        };
+        handler
+            .voice_state_update(ctx.clone(), &update(me, Some("55".parse()?)))
+            .await;
+        player.radio.continuous = true;
+        player.radio.looping = true;
+        // A REST-only context has no shard and rejects the gateway send.
+        assert!(
+            player
+                .leave()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("request failed")
+        );
+        assert!(!player.radio.continuous && !player.radio.looping);
+        handler
+            .voice_state_update(ctx.clone(), &update("77".parse()?, None))
+            .await;
+        assert!(player.leave().await.is_err());
+        assert!(
+            station
+                .disconnect(async {
+                    handler.voice_state_update(ctx, &update(me, None)).await;
+                    Ok(())
+                })
+                .await?
+        );
+        assert!(!player.leave().await?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_disconnect_without_confirmation_is_retryable() -> Result<()> {
+        let config: Config = serde_json::from_str(include_str!("../radio.example.json"))?;
+        let station = &config.stations[0];
+        station
+            .presence
+            .send_replace(Presence::Joined("55".parse()?));
+        let failed = station.disconnect(async { Ok(()) }).await.unwrap_err();
+        assert!(failed.to_string().contains("did not confirm"));
+        assert!(
+            station
+                .disconnect(async {
+                    station.presence.send_replace(Presence::Disconnected);
+                    Ok(())
+                })
+                .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_snapshot_recovers_a_missed_voice_update() -> Result<()> {
+        let config: Config = serde_json::from_str(include_str!("../radio.example.json"))?;
+        let station = &config.stations[0];
+        let guild: discordrs::Guild = serde_json::from_value(serde_json::json!({
+            "id": station.guild, "name": "Test",
+            "voice_states": [{"user_id": "42", "channel_id": "55"}]
+        }))?;
+        let mut snapshot = discordrs::model::GuildCreate::from(guild);
+        let handler = Handler {
+            config,
+            me: OnceLock::from("42".parse::<UserId>()?),
+            mentions_only: false,
+            workers: Default::default(),
+        };
+        let station = &handler.config.stations[0];
+        let http = Client::builder("test", gateway_intents::GUILDS).rest_only();
+        let ctx = Context::new(http, Default::default());
+        handler
+            .guild_create(ctx.clone(), &snapshot.clone().into())
+            .await;
+        assert!(*station.presence.borrow() == Presence::Joined("55".parse()?));
+        snapshot.voice_states.clear();
+        let absent = snapshot.into();
+        handler.guild_create(ctx.clone(), &absent).await;
+        assert!(*station.presence.borrow() == Presence::Disconnected);
+        station.presence.send_replace(Presence::Joining);
+        handler.guild_create(ctx, &absent).await;
+        assert!(*station.presence.borrow() == Presence::Joining);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn force_update_reconciles_only_after_a_successful_load() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config: Config = serde_json::from_str(include_str!("../radio.example.json"))?;
+        let mut station = config.stations.remove(0);
+        station.library.directory = dir.path().to_owned();
+        station.library.youtube = false;
+        let http = Client::builder("test", gateway_intents::GUILDS).rest_only();
+        let ctx = Context::new(http, Default::default());
+        let (mut player, _tx) = Player::new(ctx, "42".parse()?, station, Default::default());
+        player.radio.add(vec![Track {
+            source: Source::File("removed.wav".into()),
+            title: "Removed".into(),
+            artist: String::new(),
+            duration: None,
+        }]);
+        player.command(request("queue", "1")).await?;
+        player.command(request("update", "")).await?;
+        assert_eq!(player.radio.songs.len(), 1);
+        assert!(player.command(request("update", "typo")).await.is_err());
+        player.station.library.playlist = Some("PLexample123".into());
+        assert!(player.command(request("update", "force")).await.is_err());
+        assert_eq!(player.radio.songs.len(), 1);
+        player.station.library.playlist = None;
+        player.command(request("update", "force")).await?;
+        assert!(player.radio.songs.is_empty());
+        assert_eq!(player.radio.queue.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn commands_use_the_configured_library_without_logging_in() -> Result<()> {
         let mut config: Config = serde_json::from_str(include_str!("../radio.example.json"))?;
         let mut station = config.stations.remove(0);
         station.library.youtube = false;
         let http = Client::builder("test", gateway_intents::GUILDS).rest_only();
         let ctx = Context::new(http, Default::default());
-        let mut player = Player::new(ctx, "42".parse()?, station);
+        let (mut player, _tx) = Player::new(ctx, "42".parse()?, station, Default::default());
         let track = Track {
             source: Source::File("station.wav".into()),
             title: "A Song".into(),
@@ -592,12 +973,14 @@ mod tests {
             duration: Some(Duration::from_secs(65)),
         };
         player.radio.add(vec![track]);
-        assert!(
-            player
-                .command(request("find", "some"))
-                .await?
-                .contains("01:05")
-        );
+        assert!(player.command(request("find", "  ")).await.is_err());
+        assert!(player.command(request("find", "***")).await.is_err());
+        let missing = player
+            .command(request("find", "zzzzzzz"))
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("No close matches"));
+        assert!(player.radio.queue.is_empty());
         player.command(request("q", "A SONG")).await?;
         player.command(request("queue", "1")).await?;
         assert_eq!(player.radio.queue.len(), 2);

@@ -8,15 +8,18 @@ publish = false
 [dependencies]
 discordrs = { version = "3.2.1", default-features = false, features = ["gateway", "voice"] }
 hound = "3.5.1"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 opus2 = "0.4.0"
 rand = "0.9"
+rapidfuzz = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 url = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "signal"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [profile.dev]
 debug = 1
-
-[dev-dependencies]
-tempfile = "3"

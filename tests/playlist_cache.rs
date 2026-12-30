@@ -1,0 +1,147 @@
+//! Exercise the real CLI across process restarts with a local metadata fixture.
+#![cfg(unix)]
+
+use serde_json::{Value, json};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+fn check(dir: &Path, force: bool, success: bool) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bzradio"));
+    cmd.current_dir(dir).arg("check");
+    if force {
+        cmd.arg("--force");
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.success(), success, "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn playlist(entries: &[Value]) -> String {
+    json!({"_type": "playlist", "playlist_count": entries.len(), "entries": entries}).to_string()
+}
+
+fn fixture() -> std::io::Result<tempfile::TempDir> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let bin = dir.join(".yt-dlp/venv/bin");
+    fs::create_dir_all(&bin)?;
+    let stub = bin.join("yt-dlp");
+    fs::write(
+        &stub,
+        r#"#!/bin/sh
+set -eu
+case "$*" in *--dump-single-json*) ;; *) exit 1 ;; esac
+echo fetch >> calls
+case "$*" in
+    *PLcommercials*) cat spots; test ! -e fail ;;
+    *) cat music ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+    let config = r#"{"prefix":".","stations":[{"guild":"42","channel":"24","commercial_interval":1,
+        "library":{"directory":"library","youtube":true,"playlist":"PLoriginal123","commercials":"PLcommercials"}}]}"#;
+    fs::write(dir.join("radio.json"), config)?;
+    fs::write(
+        dir.join("music"),
+        playlist(&[json!({"title":"Original","id":"abcdefghijk","url":"temporary-link"})]),
+    )?;
+    fs::write(
+        dir.join("spots"),
+        playlist(&[json!({"title":"Spot","id":"01234567890"})]),
+    )?;
+    Ok(tmp)
+}
+
+#[test]
+fn cache_survives_restart_and_a_failed_second_playlist() -> std::io::Result<()> {
+    let tmp = fixture()?;
+    let dir = tmp.path();
+    let file = dir.join("radio.json");
+    let config = fs::read_to_string(&file)?;
+    assert!(check(dir, false, true).contains("Original"));
+    let cache = dir.join(".playlist-cache/v2-42.json");
+    let original = fs::read_to_string(&cache)?;
+    assert!(!original.contains("temporary-link"));
+    assert!(original.contains("Spot"));
+
+    fs::write(
+        dir.join("music"),
+        playlist(&[json!({"title":"New","id":"ABCDEFGHIJK"})]),
+    )?;
+    fs::write(dir.join("fail"), "")?;
+    assert!(check(dir, false, true).contains("Original"));
+    assert_eq!(fs::read_to_string(dir.join("calls"))?.lines().count(), 2);
+    // A nonzero extractor exit after printing usable JSON must not commit half an update.
+    check(dir, true, false);
+    assert_eq!(fs::read_to_string(&cache)?, original);
+    assert!(check(dir, false, true).contains("Original"));
+    fs::remove_file(dir.join("fail"))?;
+    assert!(check(dir, true, true).contains("New"));
+    assert!(check(dir, false, true).contains("New"));
+
+    fs::write(&file, config.replace("PLoriginal123", "PLchanged1234"))?;
+    assert!(check(dir, false, true).contains("Saved fresh"));
+    fs::write(&cache, "{truncated")?;
+    assert!(check(dir, false, true).contains("Saved fresh"));
+    fs::write(
+        &file,
+        config
+            .replace("PLoriginal123", "PLchanged1234")
+            .replace("true", "false"),
+    )?;
+    check(dir, false, false);
+    Ok(())
+}
+
+#[test]
+fn only_confirmed_empty_lists_replace_the_cache() -> std::io::Result<()> {
+    let tmp = fixture()?;
+    let dir = tmp.path();
+    let cache = dir.join(".playlist-cache/v2-42.json");
+    assert!(check(dir, false, true).contains("1 tracks • 1 commercials"));
+    let original = fs::read_to_string(&cache)?;
+    fs::write(
+        dir.join("music"),
+        playlist(&[json!({"title":"New","id":"ABCDEFGHIJK"})]),
+    )?;
+    for incomplete in [
+        "",
+        r#"{"_type":"playlist","entries":[]}"#,
+        r#"{"_type":"playlist","playlist_count":1,"entries":[]}"#,
+        r#"{"_type":"playlist","playlist_count":0,"entries":null}"#,
+    ] {
+        fs::write(dir.join("spots"), incomplete)?;
+        check(dir, true, false);
+        assert_eq!(fs::read_to_string(&cache)?, original);
+    }
+    fs::write(dir.join("spots"), playlist(&[]))?;
+    let refreshed = check(dir, true, true);
+    assert!(refreshed.contains("1 tracks • 0 commercials"));
+    assert!(refreshed.contains("New"));
+    fs::write(dir.join("music"), playlist(&[]))?;
+    assert!(check(dir, true, true).contains("0 tracks • 0 commercials"));
+    fs::write(dir.join("fail"), "")?;
+    assert!(check(dir, false, true).contains("0 tracks • 0 commercials"));
+    Ok(())
+}
+
+#[test]
+fn private_entries_and_legacy_snapshots_do_not_reenter_rotation() -> std::io::Result<()> {
+    let tmp = fixture()?;
+    let dir = tmp.path();
+    let cache = dir.join(".playlist-cache/v2-42.json");
+    assert!(check(dir, false, true).contains("Original"));
+    // v1 dropped the availability field, so previously private rows cannot be identified.
+    fs::rename(&cache, dir.join(".playlist-cache/v1-42.json"))?;
+    let private = json!({"id":"ABCDEFGHIJK","title":"Private title","availability":"private"});
+    let public = json!({"id":"abcdefghijk","title":"Public title","availability":"public"});
+    fs::write(dir.join("music"), playlist(&[private.clone(), public]))?;
+    fs::write(dir.join("spots"), playlist(&[private]))?;
+    let refreshed = check(dir, false, true);
+    assert!(refreshed.contains("1 tracks • 0 commercials"));
+    assert!(refreshed.contains("Public title"));
+    assert!(!fs::read_to_string(&cache)?.contains("ABCDEFGHIJK"));
+    fs::write(dir.join("fail"), "")?;
+    assert!(check(dir, false, true).contains("Public title"));
+    Ok(())
+}
