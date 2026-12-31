@@ -6,7 +6,7 @@ use worker::{Worker, Workers};
 use crate::{
     Result,
     display::{format_duration, progress_bar, safe_text},
-    media::{CachePolicy, Library},
+    media::{CachePolicy, Library, SourceError},
     radio::{Radio, Selection, Source, Track},
     stream, wait_for_state,
 };
@@ -352,6 +352,47 @@ impl Drop for Playback {
     }
 }
 
+#[derive(Default)]
+struct PlaybackFailures {
+    consecutive: u32,
+    internal: u8,
+}
+
+impl PlaybackFailures {
+    // None ends playback. A bad source never counts toward the safety stop
+    // for a broken audio runtime or repeated voice send failures.
+    fn skip_delay(
+        &mut self,
+        source: Option<&SourceError>,
+        radio: &Radio,
+        connected: bool,
+    ) -> Option<Duration> {
+        if !connected || (!radio.continuous && radio.queue.is_empty()) {
+            return None;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        if source.is_some() {
+            self.internal = 0;
+        } else {
+            self.internal += 1;
+            if self.internal >= 3 {
+                return None;
+            }
+        }
+
+        // Skip isolated failures immediately. Slow down if the entire
+        // playlist is unavailable, including a one-song rotation.
+        let seconds = if matches!(source, Some(SourceError::RateLimited)) {
+            30
+        } else if self.consecutive >= 3 {
+            (2_u64 << (self.consecutive - 3).min(4)).min(30)
+        } else {
+            0
+        };
+        Some(Duration::from_secs(seconds))
+    }
+}
+
 pub struct Player {
     pub ctx: Context,
     pub station: Station,
@@ -365,7 +406,7 @@ pub struct Player {
     panel: Option<MessageId>,
     lists: VecDeque<list::Listing>,
     queue_views: VecDeque<MessageId>,
-    failed: usize,
+    failures: PlaybackFailures,
     stopped_at: Duration,
 }
 
@@ -392,7 +433,7 @@ impl Player {
             panel: None,
             lists: VecDeque::new(),
             queue_views: VecDeque::new(),
-            failed: 0,
+            failures: PlaybackFailures::default(),
             stopped_at: Duration::ZERO,
         };
         (player, tx)
@@ -605,7 +646,7 @@ impl Player {
             .station
             .disconnect(self.ctx.leave_voice(self.station.guild, false, true))
             .await;
-        self.failed = 0;
+        self.failures = PlaybackFailures::default();
         self.radio.continuous = false;
         self.radio.looping = false;
         if self.panel.is_some() {
@@ -616,6 +657,11 @@ impl Player {
     }
 
     pub async fn start(&mut self, selection: Selection) {
+        self.failures = PlaybackFailures::default();
+        self.start_after(selection, Duration::ZERO).await;
+    }
+
+    async fn start_after(&mut self, selection: Selection, delay: Duration) {
         self.stop_track().await;
         if *self.shutdown.borrow() {
             return;
@@ -626,7 +672,13 @@ impl Player {
         let track = self.radio.begin(selection);
         let (pause, paused) = watch::channel(false);
         let (position_tx, position) = watch::channel(Duration::ZERO);
-        let task = tokio::spawn(stream::play(Arc::clone(voice), track, paused, position_tx));
+        let task = tokio::spawn(stream::play(
+            Arc::clone(voice),
+            track,
+            paused,
+            position_tx,
+            delay,
+        ));
         self.active = Some(Playback {
             task,
             pause,
@@ -736,33 +788,33 @@ impl Player {
             self.stopped_at = *active.position.borrow();
             self.radio.finish(self.stopped_at);
         }
-        if let Err(err) = outcome {
+        let skip = outcome.is_err();
+        let delay = if let Err(err) = outcome {
             log_error!("Playback failed: {err}");
-            self.failed += 1;
-            let disconnected = self.voice.as_ref().is_none_or(|(_, v)| !v.is_playable());
-            if self.failed >= 3
-                || (!self.radio.continuous && self.radio.queue.is_empty())
-                || disconnected
-            {
-                if disconnected {
+            let connected = self.voice.as_ref().is_some_and(|(_, v)| v.is_playable());
+            let source = err.downcast_ref::<SourceError>();
+            let Some(delay) = self.failures.skip_delay(source, &self.radio, connected) else {
+                if !connected {
                     self.cancel_starts();
                 }
-                let message = err.downcast_ref::<stream::PlaybackError>().map_or(
-                    "Playback stopped. Check the source and voice connection.",
-                    |e| e.0,
+                let message = source.map_or_else(
+                    || "Playback stopped. Check the source and voice connection.".to_owned(),
+                    ToString::to_string,
                 );
-                self.reply(message).await;
+                self.reply(&message).await;
                 self.leave_quietly().await;
                 return;
-            }
-            if self.failed == 1 {
+            };
+            if self.failures.consecutive == 1 {
                 self.reply("Could not play that track. Skipping it.").await;
             }
+            delay
         } else {
-            self.failed = 0;
-        }
-        if let Some(next) = self.radio.advance(self.failed > 0) {
-            self.start(next).await;
+            self.failures = PlaybackFailures::default();
+            Duration::ZERO
+        };
+        if let Some(next) = self.radio.advance(skip) {
+            self.start_after(next, delay).await;
         } else if !self.pending_queue() {
             self.leave_quietly().await;
         }

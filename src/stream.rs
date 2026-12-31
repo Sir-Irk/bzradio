@@ -1,7 +1,8 @@
 //! Decode one frame at a time. Pausing stops reads, applying backpressure to
 //! FFmpeg and yt-dlp. Dropping the stream stops both child processes.
 use crate::{
-    Result, media,
+    Result,
+    media::{self, SourceError},
     radio::{Source, Track},
 };
 use discordrs::{VoiceRuntimeHandle, VoiceSpeakingFlags};
@@ -17,17 +18,6 @@ use tokio::{
 
 const PERIOD: Duration = Duration::from_millis(20);
 const SAMPLES: usize = 960 * 2;
-
-#[derive(Debug)]
-pub struct PlaybackError(pub &'static str);
-
-impl std::fmt::Display for PlaybackError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for PlaybackError {}
 
 // Drain stderr concurrently so a noisy child cannot block its stdout pipe.
 // Keep only a small tail for classification, never a full log or signed URLs.
@@ -146,10 +136,10 @@ impl Stream {
                     if decoded.success()
                         || !String::from_utf8_lossy(&detail).contains("Broken pipe")
                     {
-                        return Err(PlaybackError(media::youtube_problem(&detail)).into());
+                        return Err(media::youtube_problem(&detail).into());
                     }
                 } else if status.is_none() && decoded.success() {
-                    return Err(PlaybackError("The YouTube stream did not finish.").into());
+                    return Err(SourceError::Retryable("The YouTube stream did not finish.").into());
                 }
             }
             if !decoded.success() {
@@ -159,7 +149,7 @@ impl Stream {
                 } else {
                     "FFmpeg could not decode the audio stream."
                 };
-                return Err(PlaybackError(message).into());
+                return Err(SourceError::Unavailable(message).into());
             }
             return Ok(None);
         }
@@ -183,10 +173,50 @@ pub async fn silence(voice: &VoiceRuntimeHandle) -> Result<()> {
 pub async fn play(
     voice: Arc<VoiceRuntimeHandle>,
     track: Track,
-    mut paused: watch::Receiver<bool>,
+    paused: watch::Receiver<bool>,
     position: watch::Sender<Duration>,
+    delay: Duration,
 ) -> Result<()> {
-    let mut stream = Stream::open(&track)?;
+    play_with_retry(&track.source, &position, delay, || {
+        play_once(&voice, &track, paused.clone(), &position)
+    })
+    .await
+}
+
+// Both waits belong to the cancellable audio task. The station worker stays
+// responsive to skip, leave, disconnect and shutdown throughout an outage.
+async fn play_with_retry<F: Future<Output = Result<()>>>(
+    source: &Source,
+    position: &watch::Sender<Duration>,
+    delay: Duration,
+    mut attempt: impl FnMut() -> F,
+) -> Result<()> {
+    if !delay.is_zero() {
+        time::sleep(delay).await;
+    }
+    let result = attempt().await;
+    if let Err(err) = &result
+        && matches!(source, Source::Youtube(_))
+        && position.borrow().is_zero()
+        && matches!(
+            err.downcast_ref::<SourceError>(),
+            Some(SourceError::Retryable(_))
+        )
+    {
+        log_error!("Could not start track: {err} Retrying once in 2 seconds.");
+        time::sleep(Duration::from_secs(2)).await;
+        return attempt().await;
+    }
+    result
+}
+
+async fn play_once(
+    voice: &VoiceRuntimeHandle,
+    track: &Track,
+    mut paused: watch::Receiver<bool>,
+    position: &watch::Sender<Duration>,
+) -> Result<()> {
+    let mut stream = Stream::open(track)?;
     let mut speaking = false;
     let mut elapsed = Duration::ZERO;
     let mut clock = time::interval(PERIOD);
@@ -194,7 +224,7 @@ pub async fn play(
     loop {
         if *paused.borrow() {
             if speaking {
-                silence(&voice).await?;
+                silence(voice).await?;
                 speaking = false;
             }
             paused
@@ -204,11 +234,11 @@ pub async fn play(
         }
         let frame = time::timeout(Duration::from_secs(35), stream.next())
             .await
-            .map_err(|_| "audio source timed out")??;
+            .map_err(|_| SourceError::Retryable("The audio source timed out."))??;
         let Some(frame) = frame else { break };
         if *paused.borrow() {
             if speaking {
-                silence(&voice).await?;
+                silence(voice).await?;
                 speaking = false;
             }
             paused
@@ -236,14 +266,89 @@ pub async fn play(
         position.send_replace(elapsed);
     }
     if elapsed.is_zero() {
-        return Err("empty audio stream".into());
+        return Err(SourceError::Unavailable("The audio stream was empty.").into());
     }
-    silence(&voice).await
+    silence(voice).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn youtube_startup_retries_once_then_propagates_the_final_result() {
+        let source = Source::Youtube("abcdefghijk".into());
+        let position = watch::Sender::default();
+        for recover in [true, false] {
+            let mut calls = Vec::new();
+            let start = time::Instant::now();
+            let result = play_with_retry(&source, &position, Duration::from_secs(4), || {
+                calls.push(start.elapsed().as_secs());
+                std::future::ready(if recover && calls.len() == 2 {
+                    Ok(())
+                } else {
+                    Err(media::youtube_problem(b"Could not load").into())
+                })
+            })
+            .await;
+            assert_eq!(calls, [4, 6]);
+            assert_eq!(result.is_ok(), recover);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skips_unavailable_sources_and_never_restarts_a_song_midway() {
+        let youtube = Source::Youtube("abcdefghijk".into());
+        let file = Source::File("clip.wav".into());
+        for (source, error, elapsed, attempts) in [
+            (&youtube, "HTTP Error 403", Duration::ZERO, 2),
+            (&youtube, "request timed out", Duration::ZERO, 2),
+            (&youtube, "request timed out", PERIOD, 1),
+            (&youtube, "Private video", Duration::ZERO, 1),
+            (&youtube, "Video unavailable", Duration::ZERO, 1),
+            (&youtube, "Sign in to confirm your age", Duration::ZERO, 1),
+            (
+                &youtube,
+                "Requested format is not available",
+                Duration::ZERO,
+                1,
+            ),
+            (&youtube, "HTTP Error 429", Duration::ZERO, 1),
+            (&file, "request timed out", Duration::ZERO, 1),
+        ] {
+            let position = watch::Sender::default();
+            let mut calls = 0;
+            let result = play_with_retry(source, &position, Duration::ZERO, || {
+                calls += 1;
+                position.send_replace(elapsed);
+                std::future::ready(Err(media::youtube_problem(error.as_bytes()).into()))
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(calls, attempts, "{error} at {elapsed:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_wait_never_opens_another_stream() {
+        let source = Source::Youtube("abcdefghijk".into());
+        let position = watch::Sender::default();
+        for (delay, expected) in [(0, 1), (30, 0)] {
+            let mut calls = 0;
+            let playback = play_with_retry(&source, &position, Duration::from_secs(delay), || {
+                calls += 1;
+                std::future::ready(Err(media::youtube_problem(b"load failed").into()))
+            });
+            assert!(
+                time::timeout(Duration::from_secs(1), playback)
+                    .await
+                    .is_err()
+            );
+            time::advance(Duration::from_secs(60)).await;
+            assert_eq!(calls, expected);
+        }
+    }
+
     #[tokio::test]
     #[ignore = "live network check with a public spoken video, no Discord login"]
     async fn public_speech_stream() -> Result<()> {

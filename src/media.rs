@@ -133,25 +133,45 @@ pub fn youtube() -> Command {
     cmd
 }
 
+// A bad track can be skipped without tearing down a working voice connection.
+#[derive(Debug)]
+pub enum SourceError {
+    Unavailable(&'static str),
+    Retryable(&'static str),
+    RateLimited,
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable(message) | Self::Retryable(message) => message,
+            Self::RateLimited => "YouTube is rate-limiting requests. Try again later.",
+        })
+    }
+}
+
+impl std::error::Error for SourceError {}
+
 // Never echo raw tool output into Discord. It can contain temporary media URLs.
-pub fn youtube_problem(stderr: &[u8]) -> &'static str {
+pub fn youtube_problem(stderr: &[u8]) -> SourceError {
+    use SourceError::*;
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    if text.contains("confirm your age") || text.contains("age-restricted") {
-        "YouTube requires age verification for this video."
+    if text.contains("http error 429") {
+        RateLimited
+    } else if text.contains("confirm your age") || text.contains("age-restricted") {
+        Unavailable("YouTube requires age verification for this video.")
     } else if text.contains("private video") || text.contains("video unavailable") {
-        "That YouTube video is private or unavailable."
-    } else if text.contains("http error 403") {
-        "YouTube denied the audio request (HTTP 403)."
-    } else if text.contains("http error 429") {
-        "YouTube is rate-limiting requests. Try again later."
+        Unavailable("That YouTube video is private or unavailable.")
     } else if text.contains("sign in") {
-        "YouTube requires a signed-in session for this request."
+        Unavailable("YouTube requires a signed-in session for this request.")
     } else if text.contains("requested format is not available") {
-        "YouTube offered no playable audio format."
+        Unavailable("YouTube offered no playable audio format.")
+    } else if text.contains("http error 403") {
+        Retryable("YouTube denied the audio request (HTTP 403).")
     } else if text.contains("timed out") {
-        "The YouTube request timed out."
+        Retryable("The YouTube request timed out.")
     } else {
-        "yt-dlp could not load the YouTube source."
+        Retryable("yt-dlp could not load the YouTube source.")
     }
 }
 
@@ -490,11 +510,20 @@ mod tests {
         assert_eq!(
             youtube_problem(
                 b"ERROR: HTTP Error 403: Forbidden https://example.com/?signature=private"
-            ),
+            )
+            .to_string(),
             "YouTube denied the audio request (HTTP 403)."
         );
-        assert!(youtube_problem(b"Sign in to confirm your age").contains("age verification"));
-        assert!(!youtube_problem(b"private data").contains("private data"));
+        assert!(
+            youtube_problem(b"Sign in to confirm your age")
+                .to_string()
+                .contains("age verification")
+        );
+        assert!(
+            !youtube_problem(b"private data")
+                .to_string()
+                .contains("private data")
+        );
     }
 
     #[test]

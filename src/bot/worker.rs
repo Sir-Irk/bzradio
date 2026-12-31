@@ -312,6 +312,67 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn unavailable_tracks_keep_advancing_with_bounded_delays_until_recovery() -> Result<()> {
+        let (mut player, _tx) = player()?;
+        player.radio.continuous = true;
+        player.radio.looping = true;
+        player.radio.queue.extend([song("First"), song("Second")]);
+        player.radio.add(vec![song("A"), song("B")]);
+        let error = crate::media::youtube_problem(b"Video unavailable");
+        for (title, seconds) in [
+            ("First", 0),
+            ("Second", 0),
+            ("A", 2),
+            ("B", 4),
+            ("A", 8),
+            ("B", 16),
+            ("A", 30),
+            ("B", 30),
+        ] {
+            let delay = player
+                .failures
+                .skip_delay(Some(&error), &player.radio, true);
+            assert_eq!(delay, Some(Duration::from_secs(seconds)));
+            let next = player.radio.advance(true).unwrap();
+            assert_eq!(player.radio.begin(next).title, title);
+            player.radio.finish(Duration::ZERO);
+        }
+
+        // A successful track clears the backoff and restores normal repeat.
+        player.finished(Ok(())).await;
+        assert!(player.radio.continuous && player.radio.looping);
+        assert_eq!(player.failures.consecutive, 0);
+        assert_eq!(
+            player
+                .failures
+                .skip_delay(Some(&error), &player.radio, true),
+            Some(Duration::ZERO)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_respects_voice_loss_queue_end_rate_limits_and_internal_errors() -> Result<()>
+    {
+        let (mut player, _tx) = player()?;
+        let failures = &mut player.failures;
+        let radio = &mut player.radio;
+        let error = crate::media::youtube_problem(b"HTTP Error 429");
+        assert_eq!(failures.skip_delay(Some(&error), radio, true), None);
+        radio.queue.push_back(song("Next"));
+        assert_eq!(
+            failures.skip_delay(Some(&error), radio, true),
+            Some(Duration::from_secs(30))
+        );
+        radio.continuous = true;
+        assert_eq!(failures.skip_delay(Some(&error), radio, false), None);
+        assert!(failures.skip_delay(None, radio, true).is_some());
+        assert!(failures.skip_delay(None, radio, true).is_some());
+        assert_eq!(failures.skip_delay(None, radio, true), None);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_removes_the_notice_even_if_the_post_is_in_flight() {
         let (stop, shutdown) = watch::channel(false);

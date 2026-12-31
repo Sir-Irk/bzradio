@@ -85,6 +85,17 @@ You can still pause, resume with `.play`, skip or leave. Queue and playlist
 edits wait their turn. Leaving cancels pending playback starts, so a slow
 lookup cannot bring the bot back into voice.
 
+During `.radio`, unavailable tracks are skipped even if several fail in a row.
+For YouTube timeouts, HTTP 403 or an unclassified load error, the bot tries
+once more after two seconds if no audio has played. Private or unavailable
+videos skip without a retry. A song that fails midway never restarts as a retry.
+
+After three consecutive failed tracks the bot waits two seconds before the
+next one. The delay doubles up to 30 seconds and resets after a successful
+track. YouTube rate limits trigger a 30-second wait immediately. You can still
+use `.next` or `.leave` during a wait. A lost voice connection or three
+consecutive internal playback errors can still stop playback.
+
 | Command | Behavior |
 | --- | --- |
 | `.play <title or YouTube URL>` or `.p` | Play immediately. A single request ends after queued requests unless radio or repeat is active. |
