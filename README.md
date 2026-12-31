@@ -6,33 +6,43 @@ configured text channel per server.
 
 ## Start the station
 
-On a configured Linux server, run this from the Git checkout:
+On a configured server with the checkout in `~/bzradio`, log in as the
+account that runs the bot and run this from the SSH prompt.
 
 ```sh
-./run.sh
+~/bzradio/run.sh
 ```
 
-The script fast-forwards `main` from `origin/main`, builds the release binary
-with the locked dependencies and starts the bot in the foreground. Wait for
-`Ready as` before sending commands. Press Ctrl+C to stop. The bot gives all
-stations up to 15 seconds to remove loading messages, mark players stopped
-and leave voice. Run the same command again to update and restart. Use
-`./run.sh --mentions` if another bot owns the command prefix.
+Wait for the launcher to say you can log out, then type `exit`. The bot runs
+in a detached tmux session named `bzradio`. After a new start, use `.radio`
+in Discord to start playback.
 
-Over SSH, you can run `tmux new -s bzradio` in the checkout before starting
-`./run.sh`. Press Ctrl+B, then D to detach. After reconnecting, use
-`tmux attach -t bzradio` to see the same console. The bot tolerates failed
-log writes, but it cannot recover output lost when a terminal closes.
+The same command updates a running bot. It fast-forwards `main`, builds the
+release with locked dependencies and restarts only if the executable or
+command mode changed. A restart interrupts playback and clears queued requests.
+An unchanged build keeps playing. A failed update or build leaves the old
+process running. The launcher refuses to overwrite local changes, start a
+duplicate or stop an unrelated tmux session.
 
-The launcher checks for another instance in this checkout. It stops on
-update or build errors, uncommitted edits to tracked files, or local commits
-missing from GitHub. Keep server settings in the ignored files below. Builds
-default to two parallel jobs. Use `CARGO_BUILD_JOBS=1 ./run.sh` on a small server.
+**Upgrading from the old launcher** takes one manual step. Stop the old bot
+with Ctrl+C and wait for it to exit. If you started it in a tmux shell, close
+that shell with `exit` to free the session name. At the original SSH prompt run
+`git -C ~/bzradio pull --ff-only && ~/bzradio/run.sh` once.
+
+- To see the console, use `tmux attach -t bzradio`. Press Ctrl+B, release both
+  keys, then press D to detach. Press Ctrl+C only to stop the bot.
+- Use `~/bzradio/run.sh --mentions` if another bot owns the command prefix.
+  The launcher preserves that mode when updating a running instance.
+- Use `~/bzradio/run.sh --foreground` for interactive troubleshooting with
+  the bot stopped. Add `--mentions` after `--foreground` if needed.
+- Builds default to two parallel jobs. Use `CARGO_BUILD_JOBS=1 ~/bzradio/run.sh`
+  on a small server.
 
 ## First-time setup
 
-Clone the repository with Git using an account that can fetch from GitHub.
-The launcher uses Bash, `flock` (util-linux) and `pgrep` (procps).
+Clone the repository into `~/bzradio` using an account that can fetch from
+GitHub. The launcher uses Bash, `flock` (util-linux), `pgrep` (procps) and
+tmux. Install tmux on Ubuntu with `sudo apt install tmux`.
 
 1. Install Rust 1.88 or newer, Cargo, a C compiler, CMake, FFmpeg and ffprobe.
    For YouTube, install a current [yt-dlp](https://github.com/yt-dlp/yt-dlp)
@@ -64,6 +74,7 @@ Optional local checks before starting the station:
 
 ```sh
 cargo test --locked
+bash tests/launcher.sh
 cargo run --locked -- check
 ```
 
