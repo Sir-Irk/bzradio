@@ -1,5 +1,6 @@
 //! Keep the real worker, commands and playback ownership. Only voice
 //! authorization and the audio sink are simulated.
+mod playlist;
 use super::*;
 use crate::youtube::{
     Client, DataApi, Kind,
@@ -59,9 +60,21 @@ async fn refresh(player: &mut Player, client: &Client, fixture: &Fixture) -> Res
 
 #[tokio::test]
 async fn stalled_refresh_allows_eof_pause_skip_leave_and_ordered_edits() -> Result<()> {
+    for configured in [false, true] {
+        run_stall(configured).await?;
+    }
+    Ok(())
+}
+
+async fn run_stall(configured: bool) -> Result<()> {
     let fixture = Fixture::new().await;
     let client = Client::new()?;
     let (mut p, tx) = player()?;
+    let dir = tempfile::tempdir()?;
+    let api = DataApi::offline(&fixture, dir.path(), 0)?;
+    if configured {
+        playlist::configure(&mut p, &api);
+    }
     let mut starts = offline_voice(&mut p);
     p.radio
         .add(vec![song("First"), song("Second"), song("Third")]);
@@ -106,7 +119,19 @@ async fn stalled_refresh_allows_eof_pause_skip_leave_and_ordered_edits() -> Resu
         tokio::join!(complete(music), complete(spots));
     };
     let (result, ()) = time::timeout(Duration::from_secs(2), async {
-        tokio::join!(refresh(&mut p, &client, &fixture), driver)
+        let load = async {
+            if configured {
+                let err = p.command(request("update", "force")).await.unwrap_err();
+                assert!(err.to_string().contains("Update failed"));
+                assert_eq!(p.radio.songs.len(), 3);
+                assert_eq!(p.radio.commercials[0].title, "Spot");
+                api.assert_counts(0, 0, 0, 0);
+                Ok(())
+            } else {
+                refresh(&mut p, &client, &fixture).await
+            }
+        };
+        tokio::join!(load, driver)
     })
     .await?;
     result?;
@@ -129,6 +154,7 @@ async fn stalled_controls(
     client: &Client,
     fixture: &Fixture,
     adapter: Option<&Arc<DataApi>>,
+    configured: bool,
 ) -> Result<[Duration; 3]> {
     let (mut p, tx) = player()?;
     let shutdown = p.shutdown.clone();
@@ -137,7 +163,7 @@ async fn stalled_controls(
     let mut playing = starts.recv().await.unwrap();
     let driver = async {
         let a = fixture.stall().await;
-        let b = if adapter.is_none() {
+        let b = if adapter.is_none() || configured {
             Some(fixture.stall().await)
         } else {
             None
@@ -163,6 +189,10 @@ async fn stalled_controls(
     };
     let work = async {
         if let Some(api) = adapter {
+            if configured {
+                playlist::configure(&mut p, api);
+                return p.command(request("update", "force")).await.map(|_| ());
+            }
             p.station.library.youtube = true;
             p.station.library.inject_offline(api.clone());
             p.prepare_start(&request("play", "https://youtu.be/abcdefghijk"))
@@ -182,7 +212,7 @@ async fn stalled_controls(
 #[tokio::test]
 async fn shutdown_releases_both_refresh_sockets() -> Result<()> {
     let fixture = Fixture::new().await;
-    stalled_controls(&Client::new()?, &fixture, None).await?;
+    stalled_controls(&Client::new()?, &fixture, None, false).await?;
     assert_eq!(fixture.calls(), 2);
     Ok(())
 }
@@ -247,7 +277,7 @@ async fn catalog_http_benchmark() -> Result<()> {
     let fixture = Fixture::new().await;
     let mut samples = [Vec::new(), Vec::new(), Vec::new()];
     for _ in 0..N {
-        let times = stalled_controls(&client, &fixture, None).await?;
+        let times = stalled_controls(&client, &fixture, None, false).await?;
         for (values, elapsed) in samples.iter_mut().zip(times) {
             values.push(elapsed);
         }
@@ -323,7 +353,7 @@ async fn shutdown_releases_stalled_video_socket_and_both_permits() -> Result<()>
     let fixture = Fixture::new().await;
     let tmp = tempfile::tempdir()?;
     let api = DataApi::offline(&fixture, tmp.path(), 0)?;
-    stalled_controls(api.transport_client(), &fixture, Some(&api)).await?;
+    stalled_controls(api.transport_client(), &fixture, Some(&api), false).await?;
     api.assert_counts(0, 1, 0, 0);
     Ok(())
 }
@@ -429,7 +459,7 @@ async fn catalog_adapter_benchmark() -> Result<()> {
     assert_eq!(fixture.calls(), 1000 + 3 * N);
     let mut samples = [Vec::new(), Vec::new(), Vec::new()];
     for _ in 0..N {
-        let times = stalled_controls(api.transport_client(), &fixture, Some(&api)).await?;
+        let times = stalled_controls(api.transport_client(), &fixture, Some(&api), false).await?;
         for (values, elapsed) in samples.iter_mut().zip(times) {
             values.push(elapsed);
         }

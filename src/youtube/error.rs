@@ -17,6 +17,7 @@ pub(crate) enum Error {
     SearchExhausted,
     Accounting,
     Unavailable,
+    NoUsableRows,
     Throttled,
     Server,
     Rejected,
@@ -49,6 +50,7 @@ impl fmt::Display for Error {
                 "YouTube search is out of requests for today. Paste a YouTube link or try `.find`."
             }
             Self::Accounting => "Cannot verify the YouTube search allowance. Try again later.",
+            Self::NoUsableRows => "No accessible videos in a nonempty playlist.",
             Self::Unavailable => "That YouTube video is unavailable.",
             Self::Server => "The catalog is temporarily unavailable.",
             Self::Rejected => "The catalog rejected the request.",

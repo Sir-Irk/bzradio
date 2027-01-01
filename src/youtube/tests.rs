@@ -1,5 +1,6 @@
 pub(crate) mod api;
 pub(crate) mod loopback;
+pub(crate) mod playlist;
 use super::*;
 use std::collections::VecDeque;
 

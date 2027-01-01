@@ -3,6 +3,7 @@
 mod api;
 mod budget;
 mod error;
+mod playlist;
 pub(crate) use api::DataApi;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -37,9 +38,47 @@ type Result<T> = std::result::Result<T, Error>;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Page<Row> {
     pub items: Vec<Row>,
+    #[serde(default, deserialize_with = "present")]
     pub next_page_token: Option<String>,
+    page_info: Option<Named<PageInfo>>,
     // Reject a success envelope carrying an error, even if it has items.
     error: Option<serde::de::IgnoredAny>,
+}
+
+// An explicit null token is not proof of a terminal page.
+fn present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    total_results: usize,
+}
+
+// Struct derives also accept positional arrays. Require objects at each
+// identity-bearing level, preserving Serde's duplicate-field checks.
+struct Named<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = Named<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a named object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Named)
+            }
+        }
+        d.deserialize_map(Object(std::marker::PhantomData))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +151,7 @@ impl<T: Transport> Client<T> {
             client: self,
             deadline: Instant::now() + limit,
             pages: AtomicUsize::new(0),
+            kind,
             page_limit: pages,
             retry: AtomicBool::new(!matches!(kind, Kind::Search)),
         };
@@ -161,6 +201,7 @@ pub(crate) struct Operation<'a, T> {
     client: &'a Client<T>,
     deadline: Instant,
     pages: AtomicUsize,
+    kind: Kind,
     page_limit: usize,
     retry: AtomicBool,
 }

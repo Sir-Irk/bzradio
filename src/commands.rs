@@ -60,13 +60,17 @@ impl Request {
 
 impl Player {
     async fn load_library(&mut self) -> Result<()> {
-        let (songs, spots) = self
+        let loaded = self
             .load_media("Loading the playlist…", async |station| {
-                station.load(CachePolicy::PreferCache).await
+                station.prepare(CachePolicy::PreferCache).await
             })
             .await?;
-        self.radio.add(songs);
-        self.radio.set_commercials(spots);
+        self.station.library.current(&loaded)?;
+        self.radio.add(loaded.songs);
+        self.radio.set_commercials(loaded.spots);
+        if loaded.warning {
+            self.reply(crate::bot::LOCAL_WARNING).await;
+        }
         Ok(())
     }
 
@@ -76,12 +80,14 @@ impl Player {
             "force" | "--force" => true,
             _ => return Err("Use update or update force.".into()),
         };
-        let (songs, spots) = self
+        let loaded = self
             .load_media("Refreshing the playlists…", async |station| {
-                station.load(CachePolicy::Fetch).await
+                station.prepare(CachePolicy::Fetch).await
             })
             .await
             .map_err(|err| format!("Update failed. Kept the previous playlists. {err}"))?;
+        self.station.library.current(&loaded)?;
+        let crate::media::Loaded { songs, spots, .. } = loaded;
         let summary = if replace {
             self.radio.replace_library(songs);
             "Rebuilt the playlist.".to_owned()
@@ -296,6 +302,7 @@ impl Player {
     }
 
     pub async fn command(&mut self, req: Request) -> Result<String> {
+        self.expire_catalog();
         if req.starts_playback() {
             return self.play_request(&req).await;
         }
@@ -396,6 +403,7 @@ mod tests {
     #[test]
     fn long_results_fit_a_discord_message() {
         let track = Track {
+            api_fetched: None,
             source: Source::Youtube("abcdefghijk".parse().unwrap()),
             title: "🎧".repeat(300),
             artist: String::new(),

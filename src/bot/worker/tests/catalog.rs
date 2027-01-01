@@ -457,3 +457,72 @@ async fn exhausted_command_returns_one_daily_reply_while_radio_and_links_continu
     p.leave().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn refresh_does_not_touch_search_files_or_renew_a_stored_suggestion() -> Result<()> {
+    use crate::youtube::tests::{
+        api::{ONE, detail},
+        loopback::{Fixture, body},
+        playlist::{DATE, MUSIC, injected, page},
+    };
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    if !in_fixture("refresh_does_not_touch_search_files_or_renew_a_stored_suggestion")? {
+        return Ok(());
+    }
+    let f = Fixture::new().await;
+    let clock = Arc::new(AtomicI64::new(DATE));
+    let api = injected(&f, Path::new("."), &clock);
+    let (mut p, _tx) = player()?;
+    let _starts = super::http::offline_voice(&mut p);
+    p.station.library.youtube = true;
+    p.station.library.inject_offline(api.clone());
+    p.radio.add(vec![song("Local")]);
+    let reset = jiff::Timestamp::from_second(DATE)?
+        .in_tz("America/Los_Angeles")?
+        .date()
+        .tomorrow()?;
+    fs::write("quota", format!("{reset} 000\n"))?;
+    let server = async {
+        body(&mut f.accept().await, ONE, true).await;
+        body(&mut f.accept().await, &detail("abcdefghijk"), true).await;
+    };
+    let (result, ()) = time::timeout(Duration::from_secs(5), async {
+        tokio::join!(p.command(request("q", "zzzzzzzzz")), server)
+    })
+    .await?;
+    result?;
+    assert!(p.radio.queue.is_empty());
+    let demand = fs::read_dir(".search-demand")?.next().unwrap()?.path();
+    let tally = fs::read("quota")?;
+    let observed = fs::read(&demand)?;
+    clock.fetch_add(3600, Relaxed);
+    p.station.library.playlist = Some(MUSIC.to_owned().try_into()?);
+    let server = async {
+        body(
+            &mut f.accept().await,
+            &page(MUSIC, 0, &["Abcdefghijk"], 1).to_string(),
+            true,
+        )
+        .await;
+        body(&mut f.accept().await, &detail("Abcdefghijk"), true).await;
+    };
+    let (result, ()) = time::timeout(Duration::from_secs(5), async {
+        tokio::join!(p.command(request("update", "force")), server)
+    })
+    .await?;
+    result?;
+    p.offline_pick(0).await?;
+    assert_eq!(
+        p.radio.queue[0].source,
+        Source::Youtube("abcdefghijk".parse()?)
+    );
+    assert_ne!(p.radio.songs[0].source, p.radio.queue[0].source);
+    assert_eq!(fs::read(&demand)?, observed);
+    assert_eq!(fs::read("quota")?, tally);
+    clock.store(DATE + crate::media::RETENTION, Relaxed);
+    assert!(p.offline_pick(0).await.is_err());
+    assert!(p.radio.queue.is_empty());
+    assert_eq!(p.radio.songs.len(), 1);
+    api.assert_counts(1, 2, 0, 0);
+    Ok(())
+}

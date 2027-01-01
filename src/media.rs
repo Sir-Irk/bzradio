@@ -23,6 +23,7 @@ mod yt_dlp;
 pub use id::{PlaylistId, VideoId};
 pub use yt_dlp::{youtube, youtube_problem};
 
+mod api_cache;
 mod cache;
 pub use cache::CachePolicy;
 
@@ -33,8 +34,7 @@ pub enum Provider {
     YtDlp,
 }
 
-// Interactive providers need not implement playlist enumeration. Only the
-// CLI has a playlist method and owns the v2 snapshot representation.
+// Interactive operations share a track interface. Each provider owns its playlist format.
 pub(crate) trait Catalog {
     fn video(&self, id: &VideoId) -> impl Future<Output = Result<Track>> + Send;
     fn search(&self, query: &str) -> impl Future<Output = Result<Suggestions>> + Send;
@@ -60,6 +60,8 @@ pub struct Library {
     recent: Arc<Mutex<VecDeque<(Instant, Track)>>>,
     #[serde(skip)]
     api: Option<Arc<crate::youtube::DataApi>>,
+    #[serde(skip)]
+    published: Arc<std::sync::atomic::AtomicU64>,
 }
 
 // Only these metadata fields can reach the cache. Never store stream URLs or file paths.
@@ -79,6 +81,7 @@ impl Video {
 
     fn into_track(self) -> Track {
         Track {
+            api_fetched: None,
             source: Source::Youtube(self.id),
             title: self.title,
             artist: self.channel.or(self.uploader).unwrap_or_default(),
@@ -117,7 +120,54 @@ impl std::error::Error for SourceError {}
 const FRESH_FOR: Duration = Duration::from_secs(3600);
 const MAX_RECENT: usize = 4096;
 
+pub(crate) const RETENTION: i64 = 30 * 86400;
+pub(crate) const SNAPSHOT_SWEEP: Duration = Duration::from_secs(60);
+
+pub(crate) fn retained(fetched: i64, now: i64) -> bool {
+    fetched > 0 && fetched <= now && now - fetched < RETENTION
+}
+
+pub(crate) fn valid_text(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 1024 && !s.contains("://")
+}
+
+pub(crate) struct Loaded {
+    pub songs: Vec<Track>,
+    pub spots: Vec<Track>,
+    pub warning: bool,
+    generation: Option<u64>,
+}
+
 impl Library {
+    pub(crate) fn current(&self, loaded: &Loaded) -> Result<()> {
+        if let Some(n) = loaded.generation {
+            let now = self.api.as_ref().unwrap().now()?;
+            if self.published.load(std::sync::atomic::Ordering::SeqCst) != n
+                || !loaded
+                    .songs
+                    .iter()
+                    .chain(&loaded.spots)
+                    .all(|track| track.valid_at(now))
+            {
+                return Err("Playlist refresh expired or superseded.".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expire(&self) -> Option<i64> {
+        let api = self.api.as_ref()?;
+        let now = api.now().unwrap_or_default();
+        api.expire_queries();
+        self.recent.lock().unwrap().retain(|(at, track)| {
+            at.elapsed() < FRESH_FOR
+                && track.api_fetched.is_some_and(|wall| {
+                    retained(wall, now) && now - wall < FRESH_FOR.as_secs() as i64
+                })
+        });
+        Some(now)
+    }
+
     fn enabled(&self) -> Result<()> {
         if !self.youtube {
             return Err("YouTube is disabled for this station.".into());
@@ -128,7 +178,7 @@ impl Library {
     fn cli(&self) -> Result<yt_dlp::YtDlp> {
         self.enabled()?;
         if self.api.is_some() {
-            return Err("This catalog does not support playlists.".into());
+            return Err("CLI unavailable for this catalog.".into());
         }
         Ok(match self.provider {
             Provider::YtDlp => yt_dlp::YtDlp,
@@ -139,7 +189,13 @@ impl Library {
     pub(crate) fn inject_offline(&mut self, api: Arc<crate::youtube::DataApi>) {
         // Isolate this station from any CLI rows, even on a cloned handle.
         self.recent = Arc::default();
+        self.published = Arc::default();
         self.api = Some(api);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_dir(&self) -> Option<&Path> {
+        self.api.as_ref().map(|api| api.fixture_dir())
     }
 
     pub(crate) fn uses_api(&self) -> bool {
@@ -163,6 +219,7 @@ impl Library {
     pub async fn video(&self, url: &str) -> Result<Track> {
         self.enabled()?;
         let id: VideoId = url.parse()?;
+        self.expire();
         let now = Instant::now();
         {
             let recent = self.recent.lock().unwrap();
@@ -182,15 +239,19 @@ impl Library {
     }
 
     pub async fn playlist(&self, url: &str) -> Result<Vec<Track>> {
-        let catalog = self.cli()?;
+        self.enabled()?;
         let id = PlaylistId::try_from(url.to_owned())?;
         let now = Instant::now();
-        let tracks: Vec<_> = catalog
-            .playlist(&id)
-            .await?
-            .into_iter()
-            .map(Video::into_track)
-            .collect();
+        let tracks = if let Some(api) = &self.api {
+            api.playlists(Some(&id), None, api.now()?).await?.0
+        } else {
+            self.cli()?
+                .playlist(&id)
+                .await?
+                .into_iter()
+                .map(Video::into_track)
+                .collect()
+        };
         self.remember(&tracks, now);
         Ok(tracks)
     }
@@ -207,40 +268,75 @@ impl Library {
         Ok(results.tracks)
     }
 
-    pub async fn load(
-        &self,
-        cache_file: &Path,
-        policy: CachePolicy,
-    ) -> Result<(Vec<Track>, Vec<Track>)> {
-        let mut songs = scan(&self.directory).await?;
-        let mut spots = scan(&self.directory.join("commercials")).await?;
-        if self.playlist.is_some() || self.commercials.is_some() {
-            let now = Instant::now();
-            let (lists, fetched) = self.configured_playlists(cache_file, policy).await?;
-            let song_start = songs.len();
-            let spot_start = spots.len();
-            songs.extend(lists.songs.into_iter().map(Video::into_track));
-            spots.extend(lists.spots.into_iter().map(Video::into_track));
-            // v2 has no fetch date. Only a successful pair of live reads
-            // can replace the fresh view, even on an additive update.
-            if fetched {
-                let recent = spots[spot_start..]
-                    .iter()
-                    .chain(&songs[song_start..])
-                    .rev()
-                    .take(MAX_RECENT)
-                    .map(|track| (now, track.clone()))
-                    .collect();
-                *self.recent.lock().unwrap() = recent;
+    pub(crate) async fn load(&self, dir: &Path, guild: u64, policy: CachePolicy) -> Result<Loaded> {
+        let mut loaded = Loaded {
+            songs: scan(&self.directory).await?,
+            spots: scan(&self.directory.join("commercials")).await?,
+            generation: None,
+            warning: false,
+        };
+        if self.playlist.is_none() && self.commercials.is_none() {
+            if policy == CachePolicy::Fetch {
+                self.clear_recent();
             }
-        } else if policy == CachePolicy::Fetch {
-            self.clear_recent();
+            return Ok(loaded);
         }
-        Ok((songs, spots))
+        self.enabled()?;
+        let now = Instant::now();
+        let song_start = loaded.songs.len();
+        let spot_start = loaded.spots.len();
+        let fresh = if let Some(api) = &self.api {
+            match Box::pin(self.api_pair(api, dir, guild, policy)).await {
+                Ok(pair) => {
+                    loaded.generation = Some(pair.generation);
+                    loaded.songs.extend(pair.songs);
+                    loaded.spots.extend(pair.spots);
+                    pair.fresh
+                }
+                Err(_) if policy == CachePolicy::PreferCache && !loaded.songs.is_empty() => {
+                    loaded.warning = true;
+                    return Ok(loaded);
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            let path = dir.join(format!("v2-{guild}.json"));
+            let (lists, fetched) = match self.configured_playlists(&path, policy).await {
+                Ok(pair) => pair,
+                Err(_) if policy == CachePolicy::PreferCache && !loaded.songs.is_empty() => {
+                    loaded.warning = true;
+                    return Ok(loaded);
+                }
+                Err(err) => return Err(err),
+            };
+            loaded
+                .songs
+                .extend(lists.songs.into_iter().map(Video::into_track));
+            loaded
+                .spots
+                .extend(lists.spots.into_iter().map(Video::into_track));
+            fetched
+        };
+        // No disk hit seeds fresh lookups. Check publication order while
+        // replacing the shared cache, and again at the worker's live swap.
+        if fresh {
+            let recent = loaded.spots[spot_start..]
+                .iter()
+                .chain(&loaded.songs[song_start..])
+                .rev()
+                .take(MAX_RECENT)
+                .map(|track| (now, track.clone()))
+                .collect();
+            let mut cache = self.recent.lock().unwrap();
+            self.current(&loaded)?;
+            *cache = recent;
+        }
+        self.current(&loaded)?;
+        Ok(loaded)
     }
 }
 
-async fn scan(dir: &Path) -> Result<Vec<Track>> {
+fn audio_files(dir: &Path) -> Result<Vec<PathBuf>> {
     if !dir.try_exists()? {
         return Ok(Vec::new());
     }
@@ -264,6 +360,12 @@ async fn scan(dir: &Path) -> Result<Vec<Track>> {
         }
     }
     files.sort();
+    Ok(files)
+}
+
+async fn scan(dir: &Path) -> Result<Vec<Track>> {
+    let path = dir.to_owned();
+    let files = tokio::task::spawn_blocking(move || audio_files(&path)).await??;
     let mut tracks = Vec::new();
     for path in files {
         let result = timeout(
@@ -318,6 +420,7 @@ fn local_track(path: PathBuf, info: &serde_json::Value) -> Option<Track> {
         .or_else(|| path.file_stem()?.to_str())
         .unwrap_or("Untitled");
     Some(Track {
+        api_fetched: None,
         title: title.into(),
         artist: metadata("artist").unwrap_or_default().into(),
         duration: format["duration"]

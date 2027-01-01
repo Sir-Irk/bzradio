@@ -130,11 +130,31 @@ impl Station {
         }
     }
 
+    fn cache_dir(&self) -> std::path::PathBuf {
+        #[cfg(test)]
+        if let Some(root) = self.library.fixture_dir() {
+            return root.join(".playlist-cache");
+        }
+        ".playlist-cache".into()
+    }
+
+    pub(crate) async fn prepare(&self, policy: CachePolicy) -> Result<crate::media::Loaded> {
+        self.library
+            .load(&self.cache_dir(), self.guild.get(), policy)
+            .await
+    }
+
     pub async fn load(&self, policy: CachePolicy) -> Result<(Vec<Track>, Vec<Track>)> {
-        let cache = format!(".playlist-cache/v2-{}.json", self.guild);
-        self.library.load(cache.as_ref(), policy).await
+        let loaded = self.prepare(policy).await?;
+        if loaded.warning {
+            log_error!("{}", LOCAL_WARNING);
+        }
+        Ok((loaded.songs, loaded.spots))
     }
 }
+
+pub(crate) const LOCAL_WARNING: &str =
+    "YouTube playlists unavailable. Using local audio. Try update later.";
 
 pub async fn check(policy: CachePolicy) -> Result<()> {
     for station in config()?.stations {
@@ -146,7 +166,7 @@ pub async fn check(policy: CachePolicy) -> Result<()> {
             tracks.len(),
             ads.len()
         );
-        for track in tracks.iter().take(10) {
+        for track in tracks.iter().filter(|t| t.api_fetched.is_none()).take(10) {
             log_info!("{}", safe_text(&track.title, 100));
         }
     }
@@ -406,6 +426,9 @@ pub struct Player {
     offline_voice: Option<Box<dyn Fn(crate::radio::Track) -> Playback + Send + Sync>>,
     active: Option<Playback>,
     panel: Option<MessageId>,
+    // The injected catalog has no Discord publication path. Its message
+    // sink validates outgoing payloads and retains only synthetic IDs.
+    offline_messages: std::sync::atomic::AtomicU64,
     lists: VecDeque<list::Listing>,
     queue_views: VecDeque<MessageId>,
     failures: PlaybackFailures,
@@ -435,6 +458,7 @@ impl Player {
             offline_voice: None,
             active: None,
             panel: None,
+            offline_messages: Default::default(),
             lists: VecDeque::new(),
             queue_views: VecDeque::new(),
             failures: PlaybackFailures::default(),
@@ -443,7 +467,20 @@ impl Player {
         (player, tx)
     }
 
+    fn offline_message(&self, body: CreateMessage) -> Result<MessageId> {
+        body.validate()?;
+        let id = self
+            .offline_messages
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        Ok(id.to_string().parse()?)
+    }
+
     pub async fn reply(&self, text: &str) {
+        if self.station.library.uses_api() {
+            let _ = self.offline_message(CreateMessage::new().content(text));
+            return;
+        }
         #[cfg(test)]
         if self.offline_voice.is_some() {
             return;
@@ -687,6 +724,10 @@ impl Player {
             return;
         };
         let track = self.radio.begin(selection);
+        if track.api_fetched.is_some() {
+            log_error!("Offline catalog entries have no playback provider.");
+            return;
+        }
         let (pause, paused) = watch::channel(false);
         let (position_tx, position) = watch::channel(Duration::ZERO);
         let task = tokio::spawn(stream::play(
@@ -732,7 +773,12 @@ impl Player {
         let Some(track) = self.radio.last.clone() else {
             return;
         };
-        let target = self.panel_to_edit(update).await;
+        let offline = self.station.library.uses_api();
+        let target = if offline {
+            None
+        } else {
+            self.panel_to_edit(update).await
+        };
         let (state, elapsed) = match &self.active {
             Some(active) => {
                 let t = *active.position.borrow();
@@ -762,6 +808,11 @@ impl Player {
             embed.thumbnail = Some(EmbedImage::new(format!(
                 "https://i.ytimg.com/vi/{id}/hqdefault.jpg"
             )));
+        }
+        if offline {
+            let message = CreateMessage::new().content(content).embeds(vec![embed]);
+            self.panel = self.offline_message(message).ok();
+            return;
         }
         let channel = self.station.channel;
         let http = &self.ctx.http;
@@ -1014,6 +1065,7 @@ mod tests {
         let ctx = Context::new(http, Default::default());
         let (mut player, _tx) = Player::new(ctx, "42".parse()?, station, Default::default());
         player.radio.add(vec![Track {
+            api_fetched: None,
             source: Source::File("removed.wav".into()),
             title: "Removed".into(),
             artist: String::new(),
@@ -1042,6 +1094,7 @@ mod tests {
         let ctx = Context::new(http, Default::default());
         let (mut player, _tx) = Player::new(ctx, "42".parse()?, station, Default::default());
         let track = Track {
+            api_fetched: None,
             source: Source::File("station.wav".into()),
             title: "A Song".into(),
             artist: "Someone".into(),

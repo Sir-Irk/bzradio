@@ -258,8 +258,8 @@ async fn encoded_one_page_and_one_batch_restore_search_order_and_keep_original_e
     assert_eq!(lib.search(QUERY).await?[0].source, tracks[0].source);
     lib.youtube = false;
     assert!(lib.video(link).await.is_err() && lib.search(QUERY).await.is_err());
-    lib.youtube = true;
     assert!(lib.playlist("PLfixture123").await.is_err());
+    lib.youtube = true;
     time::advance(Duration::from_secs(3300)).await;
     assert_eq!(lib.video(link).await?.source, tracks[0].source);
     assert_eq!(lib.video(second).await?.source, tracks[1].source);

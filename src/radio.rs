@@ -17,6 +17,8 @@ pub enum Source {
 
 #[derive(Debug, Clone)]
 pub struct Track {
+    // Original API fetch start (Unix seconds), preserved by every clone.
+    pub api_fetched: Option<i64>,
     pub source: Source,
     pub title: String,
     pub artist: String,
@@ -24,6 +26,11 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn valid_at(&self, now: i64) -> bool {
+        self.api_fetched
+            .is_none_or(|at| crate::media::retained(at, now))
+    }
+
     pub fn link(&self) -> Option<String> {
         match &self.source {
             Source::Youtube(id) => Some(id.url()),
@@ -117,6 +124,28 @@ impl Radio {
             self.songs.shuffle(&mut rand::rng());
         }
         self.cursor = current.and_then(|src| self.songs.iter().position(|t| t.source == src));
+    }
+
+    pub fn expire(&mut self, now: i64) {
+        let current = self.cursor.map(|i| self.songs[i].source.clone());
+        let before = (self.songs.len(), self.commercials.len());
+        self.songs.retain(|t| t.valid_at(now));
+        self.queue.retain(|t| t.valid_at(now));
+        self.commercials.retain(|t| t.valid_at(now));
+        if before.0 != self.songs.len() {
+            self.session
+                .retain(|src| self.songs.iter().any(|t| &t.source == src));
+            self.cursor = current.and_then(|src| self.songs.iter().position(|t| t.source == src));
+        }
+        if before.1 != self.commercials.len() {
+            self.spots.clear();
+        }
+        if before != (self.songs.len(), self.commercials.len()) {
+            self.library_loaded = false;
+        }
+        if self.last.as_ref().is_some_and(|t| !t.valid_at(now)) {
+            self.last = None;
+        }
     }
 
     pub fn clear(&mut self) {
@@ -263,6 +292,7 @@ mod tests {
 
     fn song(name: &str) -> Track {
         Track {
+            api_fetched: None,
             source: Source::File(name.into()),
             title: name.into(),
             artist: "DJ Test".into(),

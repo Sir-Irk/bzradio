@@ -187,3 +187,50 @@ fn private_entries_and_legacy_snapshots_do_not_reenter_rotation() -> std::io::Re
     assert!(check(dir, false, true).contains("Public title"));
     Ok(())
 }
+
+#[test]
+fn cli_rollback_ignores_api_state_and_rejects_http_injection() -> std::io::Result<()> {
+    let tmp = fixture()?;
+    let dir = tmp.path();
+    let cache = dir.join(".playlist-cache");
+    fs::create_dir(&cache)?;
+    let api = cache.join("api-v3-42.json");
+    fs::write(&api, b"independent API snapshot")?;
+    assert!(check(dir, true, true).contains("Original"));
+    let v2 = fs::read(cache.join("v2-42.json"))?;
+    fs::write(dir.join("fail"), "")?;
+    assert!(check(dir, false, true).contains("Original"));
+    check(dir, true, false);
+    assert_eq!(fs::read(cache.join("v2-42.json"))?, v2);
+    assert_eq!(fs::read(&api)?, b"independent API snapshot");
+    let file = dir.join("radio.json");
+    let config = fs::read_to_string(&file)?;
+    for field in [
+        r#""provider":"youtube-data-api""#,
+        r#""api":"http://127.0.0.1""#,
+    ] {
+        fs::write(
+            &file,
+            config.replace("\"youtube\":true", &format!("\"youtube\":true,{field}")),
+        )?;
+        check(dir, false, false);
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_page_boundaries_preserve_repeated_videos_across_restart() -> std::io::Result<()> {
+    let tmp = fixture()?;
+    let dir = tmp.path();
+    for count in [0, 1, 50, 51, 1000] {
+        fs::write(
+            dir.join("music"),
+            playlist(&vec![json!({"title":"Repeated","id":"abcdefghijk"}); count]),
+        )?;
+        let expected = format!("• {count} tracks • 1 commercials");
+        assert!(check(dir, true, true).contains(&expected));
+        assert!(check(dir, false, true).contains(&expected));
+    }
+    assert_eq!(fs::read_to_string(dir.join("calls"))?.lines().count(), 10);
+    Ok(())
+}

@@ -131,6 +131,7 @@ dependencies = [
  "rand 0.9.5",
  "rapidfuzz",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

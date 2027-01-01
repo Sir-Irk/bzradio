@@ -376,6 +376,12 @@ fn render(
 }
 
 impl Player {
+    pub(super) fn expire_listings(&mut self, now: i64) {
+        // Never remove a single row and silently shift the stored indices.
+        self.lists
+            .retain(|list| list.tracks.iter().all(|t| t.valid_at(now)));
+    }
+
     fn list_playing(&self) -> Option<(&Track, bool)> {
         Some((
             self.radio.last.as_ref()?,
@@ -448,12 +454,13 @@ impl Player {
     async fn post_listing(&mut self, tracks: Vec<Track>, search: Option<Search>) -> Result<()> {
         let page =
             render(&tracks, 0, self.list_playing(), search.as_ref()).ok_or("No tracks found.")?;
+        let offline = self.station.library.uses_api();
         #[cfg(test)]
-        if self.offline_voice.is_some() {
-            page.message().validate()?;
-            let message = self.lists.front().map_or(1, |last| last.message.get() + 1);
+        let offline = offline || self.offline_voice.is_some();
+        if offline {
+            let message = self.offline_message(page.message())?;
             self.lists.push_front(Listing {
-                message: message.to_string().parse()?,
+                message,
                 tracks,
                 search,
                 record: None,
@@ -497,6 +504,7 @@ impl Player {
     }
 
     async fn apply_list(&mut self, id: MessageId, action: Action) -> Result<Option<String>> {
+        self.expire_catalog();
         let listing = || self.lists.iter().find(|l| l.message == id).ok_or(EXPIRED);
         let edit = match action {
             Action::QueuePage(page) => self.queue_edit(id, page)?,
@@ -547,6 +555,10 @@ impl Player {
                 )));
             }
         };
+        if self.station.library.uses_api() {
+            edit.validate()?;
+            return Ok(None);
+        }
         self.ctx
             .http
             .edit_message(self.station.channel, id, &edit)
@@ -567,6 +579,10 @@ impl Player {
     }
 
     pub(super) async fn list_response(&self, control: Control, text: String) {
+        if self.station.library.uses_api() {
+            self.reply(&text).await;
+            return;
+        }
         let http = &self.ctx.http;
         let sent = match control.action {
             Action::Queue(_) => {
@@ -599,6 +615,7 @@ mod tests {
 
     pub(super) fn track(index: usize) -> Track {
         Track {
+            api_fetched: None,
             source: Source::File(format!("private/{index}.wav").into()),
             title: format!("DJ - Song {index}"),
             artist: "DJ".into(),
@@ -608,6 +625,7 @@ mod tests {
 
     fn video(index: usize) -> Track {
         Track {
+            api_fetched: None,
             source: Source::Youtube(format!("{index:011}").parse().unwrap()),
             ..track(index)
         }

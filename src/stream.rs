@@ -415,8 +415,8 @@ mod tests {
         let library: media::Library =
             serde_json::from_value(serde_json::json!({"directory": dir.path()}))?;
         let cache = dir.path().join("cache.json");
-        let (songs, spots) = library
-            .load(&cache, media::CachePolicy::PreferCache)
+        let media::Loaded { songs, spots, .. } = library
+            .load(&cache, 42, media::CachePolicy::PreferCache)
             .await?;
         assert!(!cache.exists());
         assert_eq!(songs.len(), 1);

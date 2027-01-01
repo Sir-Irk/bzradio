@@ -13,6 +13,7 @@ use tokio::{
 };
 
 const CAPACITY: usize = 32;
+const UPDATE_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(super) struct Workers {
@@ -89,7 +90,7 @@ enum Event {
 impl Worker {
     pub(super) fn new() -> (Self, mpsc::Sender<Input>) {
         let (tx, requests) = mpsc::channel(CAPACITY);
-        let mut update = time::interval(Duration::from_secs(3));
+        let mut update = time::interval(UPDATE_INTERVAL);
         update.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let worker = Self {
             requests,
@@ -154,7 +155,29 @@ impl Player {
         }
     }
 
+    pub(crate) fn expire_catalog(&mut self) {
+        self.expire_before_next_tick(false);
+    }
+
+    fn expire_before_next_tick(&mut self, idle_tick: bool) {
+        if let Some(now) = self.station.library.expire() {
+            // On periodic maintenance retire copies that would otherwise
+            // cross the age limit before the next tick.
+            let now = if idle_tick && now > 0 {
+                now + UPDATE_INTERVAL.as_secs() as i64 + 1
+            } else {
+                now
+            };
+            self.radio.expire(now);
+            self.expire_listings(now);
+            if self.radio.last.is_none() {
+                self.panel = None;
+            }
+        }
+    }
+
     async fn service(&mut self, event: Event) -> Option<Input> {
+        self.expire_before_next_tick(matches!(event, Event::Refresh));
         match event {
             Event::Input(input) => return Some(input),
             Event::Finished(outcome) => self.finished(outcome).await,
@@ -194,7 +217,7 @@ impl Player {
             &station,
             label,
             self.shutdown.subscribe(),
-            work(&station),
+            Box::pin(work(&station)),
         );
         tokio::pin!(loading);
         loop {
@@ -236,6 +259,25 @@ impl Player {
     }
 
     async fn run(mut self) {
+        // Sweep on startup and while idle, including during a stalled load.
+        // The worker never waits for directory locks, parsing or fsync.
+        let mut maintenance = JoinSet::new();
+        if self.station.library.uses_api() {
+            let station = self.station.clone();
+            maintenance.spawn(async move {
+                loop {
+                    if station
+                        .library
+                        .sweep_snapshot(&station.cache_dir(), station.guild.get())
+                        .await
+                        .is_err()
+                    {
+                        log_error!("Could not clean up expired API playlists.");
+                    }
+                    time::sleep(crate::media::SNAPSHOT_SWEEP).await;
+                }
+            });
+        }
         let mut stopping = self.shutdown.subscribe();
         loop {
             let event = tokio::select! {
@@ -305,6 +347,7 @@ mod tests {
 
     fn song(title: &str) -> Track {
         Track {
+            api_fetched: None,
             source: Source::File(title.into()),
             title: title.into(),
             artist: String::new(),

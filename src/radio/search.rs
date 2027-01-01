@@ -218,6 +218,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, &(title, artist))| Track {
+                    api_fetched: None,
                     source: Source::File(format!("{i}.wav").into()),
                     title: title.into(),
                     artist: artist.into(),

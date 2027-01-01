@@ -112,6 +112,10 @@ impl TryFrom<String> for PlaylistId {
 }
 
 impl PlaylistId {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn url(&self) -> String {
         format!("https://www.youtube.com/playlist?list={}", self.0)
     }

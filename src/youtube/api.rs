@@ -1,5 +1,5 @@
-//! Catalog only. No playlist, audio, credentials or live initialization.
-use super::{Client, Error, Kind, Operation, Result, Transport, budget::Budget};
+//! Catalog only. No audio, credentials or live initialization.
+use super::{Client, Error, Kind, Named, Operation, Result, Transport, budget::Budget};
 use crate::{
     media::{Catalog, Suggestions, VideoId},
     radio::{Source, Track},
@@ -35,9 +35,9 @@ struct SearchId {
 #[serde(rename_all = "camelCase")]
 struct Detail {
     id: VideoId,
-    status: Status,
-    snippet: Option<Snippet>,
-    content_details: Option<Content>,
+    status: Named<Status>,
+    snippet: Option<Named<Snippet>>,
+    content_details: Option<Named<Content>>,
 }
 
 #[derive(Deserialize)]
@@ -77,23 +77,26 @@ pub(super) fn duration(text: &str) -> Option<Duration> {
 }
 
 impl Detail {
-    fn track(self) -> Result<Option<Track>> {
-        if !matches!(self.status.privacy_status.as_str(), "public" | "unlisted")
-            || self.status.upload_status != "processed"
+    fn track(self, fetched: i64) -> Result<Option<Track>> {
+        if !matches!(self.status.0.privacy_status.as_str(), "public" | "unlisted")
+            || self.status.0.upload_status != "processed"
         {
             return Ok(None);
         }
-        let snippet = self.snippet.ok_or(Error::Malformed)?;
-        if snippet.title.trim().is_empty() || snippet.channel_title.trim().is_empty() {
+        let snippet = self.snippet.ok_or(Error::Malformed)?.0;
+        if !crate::media::valid_text(&snippet.title)
+            || !crate::media::valid_text(&snippet.channel_title)
+        {
             return Err(Error::Malformed);
         }
         Ok(Some(Track {
+            api_fetched: Some(fetched),
             source: Source::Youtube(self.id),
             title: snippet.title,
             artist: snippet.channel_title,
             duration: self
                 .content_details
-                .and_then(|c| c.duration)
+                .and_then(|c| c.0.duration)
                 .as_deref()
                 .and_then(duration),
         }))
@@ -103,7 +106,7 @@ impl Detail {
 #[derive(Default)]
 struct Queries {
     // The fully encoded, credential-free request includes all options.
-    rows: VecDeque<(Url, Instant, Vec<Track>)>,
+    rows: VecDeque<(Url, Instant, i64, Vec<Track>)>,
     pending: HashSet<Url>,
 }
 
@@ -125,7 +128,7 @@ pub(super) struct Counts {
 
 pub(crate) struct DataApi<T = reqwest::Client> {
     pub(super) client: Client<T>,
-    base: Url,
+    pub(super) base: Url,
     budget: Budget,
     queries: Mutex<Queries>,
     pub(super) counts: Counts,
@@ -144,9 +147,29 @@ impl<T: Transport + Send + Sync> DataApi<T> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_dir(&self) -> &std::path::Path {
+        self.budget.path.parent().unwrap()
+    }
+
+    pub(crate) fn now(&self) -> Result<i64> {
+        self.budget.now()
+    }
+
+    pub(crate) fn expire_queries(&self) {
+        let now = self.now().ok();
+        self.queries
+            .lock()
+            .unwrap()
+            .rows
+            .retain(|(_, at, wall, _)| {
+                at.elapsed() < CACHE_TTL && now.is_some_and(|n| (0..300).contains(&(n - wall)))
+            });
+    }
+
     // Do not spend searches if we already know the separate general
     // bucket cannot provide details. Cache hits bypass this check.
-    fn check_details(&self) -> Result<()> {
+    pub(super) fn check_details(&self) -> Result<()> {
         let closed = *self.details_closed.lock().unwrap();
         if let Some(until) = closed
             && self.budget.reset()? <= until
@@ -156,7 +179,20 @@ impl<T: Transport + Send + Sync> DataApi<T> {
         Ok(())
     }
 
-    async fn details(&self, op: &Operation<'_, T>, ids: &[VideoId]) -> Result<Vec<Track>> {
+    pub(super) fn note_general_limit(&self, error: Error) {
+        if error == Error::Quota
+            && let Ok(reset) = self.budget.reset()
+        {
+            *self.details_closed.lock().unwrap() = Some(reset);
+        }
+    }
+
+    pub(super) async fn details(
+        &self,
+        op: &Operation<'_, T>,
+        ids: &[VideoId],
+        fetched: i64,
+    ) -> Result<Vec<Track>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -169,22 +205,23 @@ impl<T: Transport + Send + Sync> DataApi<T> {
             .append_pair("id", &ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(","))
             .append_pair("fields", "items(id,snippet(title,channelTitle),contentDetails/duration,status(privacyStatus,uploadStatus))");
         let page = op
-            .page_with::<Detail, _>(&url, || async {
+            .page_with::<Named<Detail>, _>(&url, || async {
                 self.check_details()?;
                 self.counts.details.fetch_add(1, Relaxed);
                 Ok(())
             })
             .await
-            .inspect_err(|error| {
-                if *error == Error::Quota
-                    && let Ok(reset) = self.budget.reset()
-                {
-                    *self.details_closed.lock().unwrap() = Some(reset);
-                }
-            })?;
+            .inspect_err(|err| self.note_general_limit(*err))?;
         let mut by_id = HashMap::new();
-        for row in page.items {
-            if ids.contains(&row.id) && by_id.insert(row.id.clone(), row.track()?).is_some() {
+        if page.next_page_token.is_some() || page.items.len() > 50 {
+            return Err(Error::Malformed);
+        }
+        for Named(row) in page.items {
+            if matches!(op.kind, Kind::Refresh) && !ids.contains(&row.id) {
+                return Err(Error::Malformed);
+            }
+            if ids.contains(&row.id) && by_id.insert(row.id.clone(), row.track(fetched)?).is_some()
+            {
                 // Conflicting availability or metadata cannot safely select a recording.
                 return Err(Error::Malformed);
             }
@@ -198,7 +235,7 @@ impl<T: Transport + Send + Sync> DataApi<T> {
     pub(super) async fn lookup(&self, id: &VideoId) -> Result<Track> {
         self.client
             .run(Kind::Lookup, async |op| {
-                self.details(op, std::slice::from_ref(id))
+                self.details(op, std::slice::from_ref(id), self.now()?)
                     .await?
                     .pop()
                     .ok_or(Error::Unavailable)
@@ -212,6 +249,7 @@ impl<T: Transport + Send + Sync> DataApi<T> {
         let result = self
             .client
             .run(Kind::Search, async |op| {
+                let wall = self.now()?;
                 let mut url = self
                     .base
                     .join("/youtube/v3/search")
@@ -224,9 +262,10 @@ impl<T: Transport + Send + Sync> DataApi<T> {
                     .append_pair("q", query)
                     .append_pair("fields", "items(id/videoId)");
                 {
+                    self.expire_queries();
                     let mut cache = self.queries.lock().unwrap();
-                    cache.rows.retain(|(_, at, _)| at.elapsed() < CACHE_TTL);
-                    if let Some((_, _, tracks)) = cache.rows.iter().find(|(key, ..)| key == &url) {
+                    if let Some((_, _, _, tracks)) = cache.rows.iter().find(|(key, ..)| key == &url)
+                    {
                         self.counts.hits.fetch_add(1, Relaxed);
                         return Ok(Suggestions {
                             tracks: tracks.clone(),
@@ -273,13 +312,15 @@ impl<T: Transport + Send + Sync> DataApi<T> {
                         ids.push(row.id.video_id);
                     }
                 }
-                let tracks = self.details(op, &ids).await?;
+                let tracks = self.details(op, &ids, wall).await?;
                 op.check_deadline()?;
                 let mut cache = self.queries.lock().unwrap();
                 if cache.rows.len() == CACHE_ROWS {
                     cache.rows.pop_front();
                 }
-                cache.rows.push_back((url.clone(), fetched, tracks.clone()));
+                cache
+                    .rows
+                    .push_back((url.clone(), fetched, wall, tracks.clone()));
                 Ok(Suggestions {
                     tracks,
                     fetched: Some(fetched),

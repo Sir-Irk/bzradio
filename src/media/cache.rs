@@ -35,12 +35,15 @@ impl Snapshot {
         Some(saved)
     }
 
-    fn save(&self, path: &Path) -> Result<()> {
+    fn save(&self, path: &Path, alive: std::sync::Weak<()>) -> Result<()> {
         let dir = path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         tmp.write_all(&serde_json::to_vec(self)?)?;
         tmp.as_file().sync_all()?;
+        if alive.upgrade().is_none() {
+            return Err("Cancelled playlist save.".into());
+        }
         tmp.persist(path)?;
         Ok(())
     }
@@ -64,19 +67,31 @@ impl Library {
             music: self.playlist.as_ref().map(PlaylistId::url),
             commercials: self.commercials.as_ref().map(PlaylistId::url),
         };
-        if policy == CachePolicy::PreferCache
-            && let Some(saved) = Snapshot::read(path, &sources)
-        {
-            log_info!("Loaded cached playlists from {}", path.display());
-            return Ok((saved, false));
-        }
+        let sources = if policy == CachePolicy::PreferCache {
+            let file = path.to_owned();
+            let (saved, sources) =
+                tokio::task::spawn_blocking(move || (Snapshot::read(&file, &sources), sources))
+                    .await?;
+            if let Some(saved) = saved {
+                log_info!("Loaded cached playlists from {}", path.display());
+                return Ok((saved, false));
+            }
+            sources
+        } else {
+            sources
+        };
 
         let fresh = Snapshot {
             songs: self.fetch_list(self.playlist.as_ref()).await?,
             spots: self.fetch_list(self.commercials.as_ref()).await?,
             sources,
         };
-        if let Err(err) = fresh.save(path) {
+        let file = path.to_owned();
+        let alive = std::sync::Arc::new(());
+        let guard = std::sync::Arc::downgrade(&alive);
+        let (saved, fresh) =
+            tokio::task::spawn_blocking(move || (fresh.save(&file, guard), fresh)).await?;
+        if let Err(err) = saved {
             log_error!("Could not save playlist cache {}: {err}", path.display());
             // Allow a cold start on read-only storage, but never claim a manual
             // refresh succeeded if the old snapshot would return on restart.

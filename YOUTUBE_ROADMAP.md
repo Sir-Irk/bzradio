@@ -1,10 +1,11 @@
 # BZRadio · Replacing yt-dlp in Rust
 
-**Status — Stage 3 tested offline on top of `0c8e5cb`.** See the
+**Status — Stage 4 tested offline on top of `165be37`.** See the
 [baseline and Stage 1 results](YOUTUBE_RESULTS.md),
-[Stage 2 results](YOUTUBE_STAGE_2_RESULTS.md) and
-[Stage 3 results](YOUTUBE_STAGE_3_RESULTS.md). A representative week of search
-demand and a permitted live replacement audio source remain open. Stage 4
+[Stage 2 results](YOUTUBE_STAGE_2_RESULTS.md),
+[Stage 3 results](YOUTUBE_STAGE_3_RESULTS.md) and
+[Stage 4 results](YOUTUBE_STAGE_4_RESULTS.md). A representative week of search
+demand and a permitted live replacement audio source remain open. Stage 5
 has not started.
 
 BZRadio serves one Discord server. Optimize for one
@@ -172,17 +173,22 @@ still work, the queue keeps playing and search resumes after reset.
 
 ### 4. Make playlist refresh safe and efficient
 
-- [ ] Read
+The [injected adapter](src/youtube/playlist.rs) and [API snapshot](src/media/api_cache.rs)
+passed the [offline tests and refresh benchmark](YOUTUBE_STAGE_4_RESULTS.md).
+The offline message sink discards rendered API output. Live Discord retention
+and deletion during downtime remain open, so the last item stays unchecked.
+
+- [x] Read
   [playlist items](https://developers.google.com/youtube/data/reference/rest/v3/playlistItems/list)
   in pages of 50. Batch unique detail IDs in groups of 50, join by ID and restore source
   order. Count raw rows before filtering unavailable entries or applying rotation
   deduplication. Fetch music and spots concurrently within the shared limit.
-- [ ] Reject repeated page tokens, missing pages, conflicting totals, duplicate playlist item
+- [x] Reject repeated page tokens, missing pages, conflicting totals, duplicate playlist item
   IDs and ambiguous empty responses. A video may legitimately appear twice. Confirm an empty
   supported playlist against its
   [item count](https://developers.google.com/youtube/data/reference/rest/v3/playlists) before
   clearing saved entries. An inaccessible list must never erase a good one.
-- [ ] Extend [cache.rs](src/media/cache.rs) and [Station::load](src/bot.rs) with a separate
+- [x] Extend [cache.rs](src/media/cache.rs) and [Station::load](src/bot.rs) with a separate
   versioned snapshot per station, provider and source pair. Keep v2 separate for rollback.
   Timestamp fresh data, publish both lists atomically and prevent older concurrent writers
   from overwriting newer results. Never persist media bytes, stream URLs, credentials or

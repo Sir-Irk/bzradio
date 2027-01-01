@@ -55,7 +55,7 @@ impl Tally {
 
 #[derive(Clone)]
 pub(super) struct Budget {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     clock: Arc<dyn Fn() -> Result<Timestamp> + Send + Sync>,
     writer: Arc<tokio::sync::Mutex<()>>,
     exhausted: Arc<Mutex<Option<Date>>>,
@@ -83,6 +83,10 @@ impl Budget {
         File::create_new(&self.path)
             .and_then(|mut f| f.write_all(tally.line().as_bytes()))
             .map_err(|_| Error::Accounting)
+    }
+
+    pub(super) fn now(&self) -> Result<i64> {
+        Ok((self.clock)()?.as_second())
     }
 
     // Tomorrow's civil date, never "now + 24 hours".

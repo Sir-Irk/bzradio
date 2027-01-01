@@ -40,15 +40,19 @@ impl Player {
     }
 
     pub(crate) async fn post_queue(&mut self) -> Result<()> {
-        let message = self
-            .ctx
-            .http
-            .create_message(self.station.channel, &self.queue_message())
-            .await?;
+        let id = if self.station.library.uses_api() {
+            self.offline_message(self.queue_message())?
+        } else {
+            self.ctx
+                .http
+                .create_message(self.station.channel, &self.queue_message())
+                .await?
+                .id
+        };
         // A read-only view needs only its message ID. Keep these separate so
         // browsing the queue never expires a rotation or search dropdown.
         if self.radio.queue.len() > PAGE_SIZE {
-            self.queue_views.push_front(message.id);
+            self.queue_views.push_front(id);
             self.queue_views.truncate(HISTORY);
         }
         Ok(())
