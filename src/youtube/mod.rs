@@ -1,6 +1,9 @@
 //! HTTP policy for catalog adapters. No provider selection or audio state.
 //! Keep one client and lend an operation to all the reads for one command.
+mod api;
+mod budget;
 mod error;
+pub(crate) use api::DataApi;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -171,6 +174,16 @@ impl<T: Transport> Operation<'_, T> {
     }
 
     pub(crate) async fn page<Row: DeserializeOwned>(&self, url: &Url) -> Result<Page<Row>> {
+        self.page_with(url, || async { Ok(()) }).await
+    }
+
+    // The hook runs on every actual attempt, after queueing and cooldown.
+    // A metered hook checks the deadline again after any asynchronous work.
+    async fn page_with<Row: DeserializeOwned, F: Future<Output = Result<()>>>(
+        &self,
+        url: &Url,
+        dispatch: impl Fn() -> F,
+    ) -> Result<Page<Row>> {
         if self.pages.fetch_add(1, Ordering::Relaxed) >= self.page_limit {
             return Err(Error::PageLimit);
         }
@@ -179,35 +192,42 @@ impl<T: Transport> Operation<'_, T> {
             .outstanding
             .try_acquire()
             .map_err(|_| Error::Busy)?;
-        match self.attempt(url).await {
+        match self.attempt(url, &dispatch).await {
             Err(Error::ReadTimeout | Error::Server)
                 if self.retry.swap(false, Ordering::Relaxed) =>
             {
                 time::sleep(self.client.transport.backoff()).await;
-                self.attempt(url).await
+                self.attempt(url, &dispatch).await
             }
             result => result,
         }
     }
 
-    async fn attempt<Row: DeserializeOwned>(&self, url: &Url) -> Result<Page<Row>> {
+    async fn attempt<Row: DeserializeOwned, F: Future<Output = Result<()>>>(
+        &self,
+        url: &Url,
+        dispatch: &impl Fn() -> F,
+    ) -> Result<Page<Row>> {
         let client = self.client;
         let _slot = client.active.acquire().await.map_err(|_| Error::Busy)?;
         client.wait_for_rate_limit(self.deadline).await?;
         // timeout_at polls the inner future first, including after a long
         // scheduling delay. Never issue a late request on that last poll.
         self.check_deadline()?;
+        dispatch().await?;
         let mut response = client.transport.send(url).await?;
         let status = response.status();
-        if (status.is_server_error() || matches!(status.as_u16(), 403 | 429))
-            && let Some(value) = response.headers().get(RETRY_AFTER)
-        {
-            client.cool_down(error::retry_after(value));
-        }
         let body = read_body(&mut response).await;
         if status != StatusCode::OK {
             let error = error::classify(status, body.as_deref());
-            if error == Error::Throttled && !response.headers().contains_key(RETRY_AFTER) {
+            // Daily exhaustion applies to one quota bucket. It must not
+            // impose a shared Retry-After on otherwise healthy reads.
+            if error != Error::Quota
+                && (status.is_server_error() || matches!(status.as_u16(), 403 | 429))
+                && let Some(value) = response.headers().get(RETRY_AFTER)
+            {
+                client.cool_down(error::retry_after(value));
+            } else if error == Error::Throttled {
                 client.cool_down(Duration::from_secs(1));
             }
             return Err(error);

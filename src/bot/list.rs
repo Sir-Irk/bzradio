@@ -30,6 +30,13 @@ pub(crate) enum SearchKind {
     Find,
     Library,
     YouTube,
+    DataApi,
+}
+
+impl SearchKind {
+    fn remote(self) -> bool {
+        matches!(self, Self::YouTube | Self::DataApi)
+    }
 }
 
 struct Search {
@@ -226,8 +233,11 @@ fn header(
             SearchKind::Find => "🔎  SEARCH RESULTS",
             SearchKind::Library => "🎵  LIBRARY SUGGESTIONS",
             SearchKind::YouTube => "▶️  YOUTUBE SUGGESTIONS",
+            SearchKind::DataApi => "YouTube",
         }));
-        embed.title = Some(format!("“{}”", markdown(&search.query, 120)));
+        if search.kind != SearchKind::DataApi {
+            embed.title = Some(format!("“{}”", markdown(&search.query, 120)));
+        }
     } else if let Some((track, paused)) = playing {
         embed.author = Some(EmbedAuthor::new(if paused {
             "⏸️  PAUSED"
@@ -284,6 +294,41 @@ fn song_row(
     }
 }
 
+// The offline API preview uses the full title and channel. Escape Discord
+// markup without stripping artist prefixes or inventing shorter titles.
+// The picker contains station controls only and refers to the numbered links.
+fn api_row(
+    text: &mut String,
+    index: usize,
+    track: &Track,
+    select: &mut StringSelect,
+) -> Option<()> {
+    fn escape(value: &str) -> String {
+        let mut escaped = String::new();
+        for c in value.chars() {
+            if "\\`*_~|[]<>@".contains(c) {
+                escaped.push('\\');
+            }
+            escaped.push(c);
+        }
+        escaped
+    }
+    let number = index + 1;
+    writeln!(
+        text,
+        "`{number:02}`  [{}]({}) · {}",
+        escape(&track.title),
+        track.link()?,
+        escape(&track.artist)
+    )
+    .ok()?;
+    select.options.push(SelectOption::new(
+        &format!("Queue result {number:02}"),
+        &index.to_string(),
+    ));
+    (text.encode_utf16().count() <= 4096).then_some(())
+}
+
 fn render(
     tracks: &[Track],
     page: usize,
@@ -300,6 +345,10 @@ fn render(
     let mut select = StringSelect::new(format!("bz:list:queue:{page}"));
     select.placeholder = Some("Queue a song…".into());
     for (i, track) in tracks.iter().enumerate().take(end).skip(start) {
+        if search.is_some_and(|s| s.kind == SearchKind::DataApi) {
+            api_row(&mut text, i, track, &mut select)?;
+            continue;
+        }
         let link = search
             .filter(|s| s.kind == SearchKind::YouTube)
             .and_then(|_| track.link());
@@ -399,6 +448,20 @@ impl Player {
     async fn post_listing(&mut self, tracks: Vec<Track>, search: Option<Search>) -> Result<()> {
         let page =
             render(&tracks, 0, self.list_playing(), search.as_ref()).ok_or("No tracks found.")?;
+        #[cfg(test)]
+        if self.offline_voice.is_some() {
+            page.message().validate()?;
+            let message = self.lists.front().map_or(1, |last| last.message.get() + 1);
+            self.lists.push_front(Listing {
+                message: message.to_string().parse()?,
+                tracks,
+                search,
+                record: None,
+                thumbnail: None,
+            });
+            self.lists.truncate(HISTORY);
+            return Ok(());
+        }
         let msg = if search.as_ref().is_some_and(|s| s.kind != SearchKind::Find) {
             self.ctx
                 .http
@@ -423,6 +486,13 @@ impl Player {
                 .map(|image| image.url.clone()),
         });
         self.lists.truncate(HISTORY);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn offline_pick(&mut self, index: usize) -> Result<()> {
+        let id = self.lists.front().ok_or(EXPIRED)?.message;
+        self.apply_list(id, Action::Queue(index)).await?;
         Ok(())
     }
 
@@ -454,12 +524,9 @@ impl Player {
                 let selected = list.tracks.get(index).ok_or(EXPIRED)?;
                 // Only YouTube suggestions can queue outside the rotation.
                 // The click selects a stored result by index, never by URL.
-                let track = if list
-                    .search
-                    .as_ref()
-                    .is_some_and(|s| s.kind == SearchKind::YouTube)
-                {
+                let track = if let Some(search) = list.search.as_ref().filter(|s| s.kind.remote()) {
                     if !self.station.library.youtube
+                        || (search.kind == SearchKind::DataApi) != self.station.library.uses_api()
                         || !matches!(selected.source, Source::Youtube(_))
                     {
                         return Err(EXPIRED.into());
@@ -590,6 +657,33 @@ mod tests {
             ),
             Some(Action::Queue(9))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn api_picker_uses_the_full_title_per_link_and_only_numbered_station_controls() -> Result<()> {
+        let tracks = [video(2), video(1)];
+        let search = Search {
+            query: "SECRET".into(),
+            total: 2,
+            kind: SearchKind::DataApi,
+        };
+        let message = render(&tracks, 0, None, Some(&search)).unwrap().message();
+        message.validate()?;
+        let data = serde_json::to_value(message)?;
+        assert!(!data.to_string().contains("SECRET"));
+        let embed = &data["embeds"][0];
+        assert_eq!(embed["author"]["name"], "YouTube");
+        let text = embed["description"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "`01`  [DJ - Song 2](https://www.youtube.com/watch?v=00000000002) · DJ"
+            )
+        );
+        let options = &data["components"][0]["components"][0]["options"];
+        assert_eq!(options[0]["label"], "Queue result 01");
+        assert_eq!(options[0]["value"], "0");
+        assert!(render(&tracks, 1, None, Some(&search)).is_none());
         Ok(())
     }
 

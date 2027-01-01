@@ -30,12 +30,16 @@ impl Fixture {
     }
 
     pub async fn accept(&self) -> TcpStream {
-        let (mut socket, _) = self.listener.accept().await.unwrap();
-        self.request(&mut socket).await;
-        socket
+        self.accept_path().await.0
     }
 
-    pub async fn request(&self, socket: &mut TcpStream) {
+    pub async fn accept_path(&self) -> (TcpStream, String) {
+        let (mut socket, _) = self.listener.accept().await.unwrap();
+        let path = self.request(&mut socket).await;
+        (socket, path)
+    }
+
+    pub async fn request(&self, socket: &mut TcpStream) -> String {
         let mut bytes = [0; 4096];
         let mut used = 0;
         while !bytes[..used].ends_with(b"\r\n\r\n") {
@@ -44,6 +48,13 @@ impl Fixture {
             used += n;
         }
         self.requests.fetch_add(1, Ordering::Relaxed);
+        let request = std::str::from_utf8(&bytes[..used]).unwrap();
+        let line = request.lines().next().unwrap();
+        line.strip_prefix("GET ")
+            .unwrap()
+            .strip_suffix(" HTTP/1.1")
+            .unwrap()
+            .to_owned()
     }
 
     pub async fn stall(&self) -> TcpStream {
@@ -83,10 +94,14 @@ pub(crate) async fn complete(mut socket: TcpStream) {
 }
 
 pub(crate) async fn respond(socket: &mut TcpStream, close: bool) {
+    body(socket, GOOD, close).await;
+}
+
+pub(crate) async fn body(socket: &mut TcpStream, json: &str, close: bool) {
     let connection = if close { "Connection: close\r\n" } else { "" };
     let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{connection}\r\n{GOOD}",
-        GOOD.len()
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{connection}\r\n{json}",
+        json.len()
     );
     socket.write_all(reply.as_bytes()).await.unwrap();
 }

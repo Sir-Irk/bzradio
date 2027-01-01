@@ -14,6 +14,9 @@ pub(crate) enum Error {
     Malformed,
     Denied,
     Quota,
+    SearchExhausted,
+    Accounting,
+    Unavailable,
     Throttled,
     Server,
     Rejected,
@@ -41,7 +44,12 @@ impl fmt::Display for Error {
             Self::Malformed => "Invalid catalog response.",
             Self::Denied => "Catalog access denied.",
             Self::Quota => "The catalog quota is exhausted.",
-            Self::Throttled => "The catalog is rate limiting requests.",
+            Self::Throttled => "YouTube is busy. Try again shortly.",
+            Self::SearchExhausted => {
+                "YouTube search is out of requests for today. Paste a YouTube link or try `.find`."
+            }
+            Self::Accounting => "Cannot verify the YouTube search allowance. Try again later.",
+            Self::Unavailable => "That YouTube video is unavailable.",
             Self::Server => "The catalog is temporarily unavailable.",
             Self::Rejected => "The catalog rejected the request.",
         })

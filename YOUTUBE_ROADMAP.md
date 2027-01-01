@@ -1,9 +1,10 @@
 # BZRadio · Replacing yt-dlp in Rust
 
-**Status — Stage 2 tested offline on top of `5256319`.** See the
-[baseline and Stage 1 results](YOUTUBE_RESULTS.md) and
-[Stage 2 results](YOUTUBE_STAGE_2_RESULTS.md). A representative week of search
-demand and a permitted live replacement audio source remain open. Stage 3
+**Status — Stage 3 tested offline on top of `0c8e5cb`.** See the
+[baseline and Stage 1 results](YOUTUBE_RESULTS.md),
+[Stage 2 results](YOUTUBE_STAGE_2_RESULTS.md) and
+[Stage 3 results](YOUTUBE_STAGE_3_RESULTS.md). A representative week of search
+demand and a permitted live replacement audio source remain open. Stage 4
 has not started.
 
 BZRadio serves one Discord server. Optimize for one
@@ -143,17 +144,22 @@ start.
 
 ### 3. Implement direct lookup and search
 
-- [ ] Fetch title, channel, duration and availability by ID through
+The [adapter](src/youtube/api.rs) is available by offline test injection.
+The [results](YOUTUBE_STAGE_3_RESULTS.md) cover the 300-command replay,
+last-slot race, restart and Pacific resets. Discord display and retention
+still need qualification before enabling any API provider.
+
+- [x] Fetch title, channel, duration and availability by ID through
   [videos.list](https://developers.google.com/youtube/data/reference/rest/v3/videos/list).
   Parse ISO 8601 durations, including days and missing values. Preserve unknown duration as
   `None`. Map omitted IDs to unavailable results.
-- [ ] Preserve [local matching](src/radio/search.rs) and the queue-only fallback in
+- [x] Preserve [local matching](src/radio/search.rs) and the queue-only fallback in
   [commands.rs](src/commands.rs). Use
   [search.list](https://developers.google.com/youtube/data/reference/rest/v3/search/list) for
   at most ten video suggestions. Keep the displayed ID bound to the [picker](src/bot/list.rs).
   A single suggestion still needs selection. Review attribution, order and display rules
   before applying the existing YouTube ranking.
-- [ ] Use a small in-memory cache for repeated queries where permitted. Key by query and
+- [x] Use a small in-memory cache for repeated queries where permitted. Key by query and
   search options. Count calls actually sent, including failures, separately from cache hits.
   Persist just the daily tally and reset date across restarts. Treat the provider's quota
   response as authoritative. Show a busy message for transient limits and the daily message

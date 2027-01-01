@@ -314,3 +314,146 @@ async fn explicit_leave_prevents_a_pending_play_from_rejoining() -> Result<()> {
     assert_eq!(fs::read_to_string("calls")?, "video\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn stage_three_replays_300_queue_commands_and_keeps_search_observational() -> Result<()> {
+    use crate::youtube::{
+        DataApi,
+        tests::{
+            api::{ONE, detail},
+            loopback::{Fixture, body},
+        },
+    };
+    if !in_fixture("stage_three_replays_300_queue_commands_and_keeps_search_observational")? {
+        return Ok(());
+    }
+    let fixture = Fixture::new().await;
+    let api = DataApi::offline(&fixture, Path::new("."), 0)?;
+    let (mut p, _tx) = player()?;
+    let _starts = super::http::offline_voice(&mut p);
+    p.station.library.youtube = true;
+    p.station.library.inject_offline(api.clone());
+    p.radio.add(vec![song("CHVRCHES")]);
+    p.command(request("find", "CHVCHES")).await?;
+    p.command(request("list", "")).await?;
+    assert!(p.prepare_start(&request("play", "zzzzzzzz")).await.is_err());
+    for _ in 0..238 {
+        p.command(request("q", "CHVRCHES")).await?;
+    }
+    p.command(request("q", "1")).await?;
+    p.command(request("q", "CHVCHES")).await?;
+    assert_eq!(p.radio.queue.len(), 239);
+    p.offline_pick(0).await?;
+    api.assert_counts(0, 0, 0, 0);
+    let server = async {
+        for i in 0..40 {
+            let (mut socket, path) = fixture.accept_path().await;
+            let id = format!("v{i:010}");
+            assert!(path.contains(&format!("&id={id}&")));
+            body(&mut socket, &detail(&id), true).await;
+        }
+        for i in 0..20 {
+            let (mut socket, path) = fixture.accept_path().await;
+            assert!(path.contains(&format!("&q=zzzzzzzz{i}&")));
+            body(&mut socket, ONE, false).await;
+            assert!(
+                fixture
+                    .request(&mut socket)
+                    .await
+                    .contains("&id=abcdefghijk&")
+            );
+            body(&mut socket, &detail("abcdefghijk"), true).await;
+        }
+    };
+    let driver = async {
+        for i in 0..40 {
+            p.command(request("q", &format!("https://youtu.be/v{i:010}")))
+                .await?;
+        }
+        assert_eq!(p.radio.queue.len(), 280);
+        for i in 0..20 {
+            p.command(request("q", &format!("zzzzzzzz{i}"))).await?;
+            assert_eq!(p.radio.queue.len(), 280 + i);
+            p.offline_pick(0).await?;
+            assert_eq!(
+                p.radio.queue.back().unwrap().source,
+                Source::Youtube("abcdefghijk".parse()?)
+            );
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let ((), result) = time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server, driver)
+    })
+    .await?;
+    result?;
+    assert_eq!(p.radio.queue.len(), 300);
+    api.assert_counts(20, 60, 0, 0);
+    assert_eq!(fixture.calls(), 80);
+    assert_eq!(fs::read_to_string("quota")?, "2026-12-31 020\n");
+    p.command(request("q", "zzzzzzzz0")).await?;
+    p.offline_pick(0).await?;
+    p.command(request("q", LINK)).await?;
+    api.assert_counts(20, 60, 1, 0);
+    let attempts = fs::read_dir(".search-demand")?
+        .map(|entry| {
+            fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        })
+        .sum::<u64>();
+    assert_eq!(attempts, 21);
+    assert!(!Path::new("calls").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn exhausted_command_returns_one_daily_reply_while_radio_and_links_continue() -> Result<()> {
+    use crate::youtube::{
+        DataApi,
+        tests::{
+            api::detail,
+            loopback::{Fixture, body},
+        },
+    };
+    if !in_fixture("exhausted_command_returns_one_daily_reply_while_radio_and_links_continue")? {
+        return Ok(());
+    }
+    let fixture = Fixture::new().await;
+    let api = DataApi::offline(&fixture, Path::new("."), 100)?;
+    let (mut p, _tx) = player()?;
+    let mut starts = super::http::offline_voice(&mut p);
+    p.station.library.youtube = true;
+    // A CLI row in the original handle must not leak through the injection.
+    assert_eq!(p.station.library.video(LINK).await?.title, "Tone");
+    let cli = p.station.library.clone();
+    p.station.library.inject_offline(api.clone());
+    p.radio.add(vec![song("Station")]);
+    p.start(Selection::Request(song("Playing"))).await;
+    let _playing = starts.recv().await.unwrap();
+    let message = p
+        .command(request("q", "zzzzzzz"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        message,
+        "YouTube search is out of requests for today. Paste a YouTube link or try `.find`."
+    );
+    p.command(request("q", "Station")).await?;
+    let server = async { body(&mut fixture.accept().await, &detail("abcdefghijk"), true).await };
+    let (queued, ()) = time::timeout(Duration::from_secs(2), async {
+        tokio::join!(p.command(request("q", LINK)), server)
+    })
+    .await?;
+    queued?;
+    assert_eq!(p.radio.queue[1].title, "Generated tone");
+    assert_eq!(cli.video(LINK).await?.title, "Tone");
+    assert_eq!(fs::read_to_string("calls")?, "video\n");
+    assert!(p.playing());
+    api.assert_counts(0, 1, 0, 1);
+    p.leave().await?;
+    Ok(())
+}

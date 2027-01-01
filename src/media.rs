@@ -33,10 +33,17 @@ pub enum Provider {
     YtDlp,
 }
 
-trait Catalog {
-    fn video(&self, id: &VideoId) -> impl Future<Output = Result<Video>> + Send;
-    fn playlist(&self, id: &PlaylistId) -> impl Future<Output = Result<Vec<Video>>> + Send;
-    fn search(&self, query: &str) -> impl Future<Output = Result<Vec<Video>>> + Send;
+// Interactive providers need not implement playlist enumeration. Only the
+// CLI has a playlist method and owns the v2 snapshot representation.
+pub(crate) trait Catalog {
+    fn video(&self, id: &VideoId) -> impl Future<Output = Result<Track>> + Send;
+    fn search(&self, query: &str) -> impl Future<Output = Result<Suggestions>> + Send;
+}
+
+pub(crate) struct Suggestions {
+    pub tracks: Vec<Track>,
+    // Query hits must never refresh or reinsert exact-ID rows.
+    pub fetched: Option<Instant>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -51,6 +58,8 @@ pub struct Library {
     pub commercials: Option<PlaylistId>,
     #[serde(skip)]
     recent: Arc<Mutex<VecDeque<(Instant, Track)>>>,
+    #[serde(skip)]
+    api: Option<Arc<crate::youtube::DataApi>>,
 }
 
 // Only these metadata fields can reach the cache. Never store stream URLs or file paths.
@@ -109,13 +118,32 @@ const FRESH_FOR: Duration = Duration::from_secs(3600);
 const MAX_RECENT: usize = 4096;
 
 impl Library {
-    fn catalog(&self) -> Result<impl Catalog> {
+    fn enabled(&self) -> Result<()> {
         if !self.youtube {
             return Err("YouTube is disabled for this station.".into());
+        }
+        Ok(())
+    }
+
+    fn cli(&self) -> Result<yt_dlp::YtDlp> {
+        self.enabled()?;
+        if self.api.is_some() {
+            return Err("This catalog does not support playlists.".into());
         }
         Ok(match self.provider {
             Provider::YtDlp => yt_dlp::YtDlp,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_offline(&mut self, api: Arc<crate::youtube::DataApi>) {
+        // Isolate this station from any CLI rows, even on a cloned handle.
+        self.recent = Arc::default();
+        self.api = Some(api);
+    }
+
+    pub(crate) fn uses_api(&self) -> bool {
+        self.api.is_some()
     }
 
     pub fn clear_recent(&self) {
@@ -133,7 +161,7 @@ impl Library {
     }
 
     pub async fn video(&self, url: &str) -> Result<Track> {
-        let catalog = self.catalog()?;
+        self.enabled()?;
         let id: VideoId = url.parse()?;
         let now = Instant::now();
         {
@@ -145,13 +173,16 @@ impl Library {
                 return Ok(track.clone());
             }
         }
-        let track = catalog.video(&id).await?.into_track();
+        let track = match &self.api {
+            Some(api) => api.video(&id).await?,
+            None => self.cli()?.video(&id).await?,
+        };
         self.remember(std::slice::from_ref(&track), now);
         Ok(track)
     }
 
     pub async fn playlist(&self, url: &str) -> Result<Vec<Track>> {
-        let catalog = self.catalog()?;
+        let catalog = self.cli()?;
         let id = PlaylistId::try_from(url.to_owned())?;
         let now = Instant::now();
         let tracks: Vec<_> = catalog
@@ -165,12 +196,15 @@ impl Library {
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<Track>> {
-        let now = Instant::now();
-        let videos = self.catalog()?.search(query).await?;
-        let mut tracks = videos.into_iter().map(Video::into_track).collect();
-        crate::radio::rank_youtube(query, &mut tracks);
-        self.remember(&tracks, now);
-        Ok(tracks)
+        self.enabled()?;
+        let results = match &self.api {
+            Some(api) => api.search(query).await?,
+            None => self.cli()?.search(query).await?,
+        };
+        if let Some(fetched) = results.fetched {
+            self.remember(&results.tracks, fetched);
+        }
+        Ok(results.tracks)
     }
 
     pub async fn load(
@@ -310,7 +344,7 @@ mod local_tests {
         let error = unknown.err().unwrap().to_string();
         assert!(error.contains("native") && error.contains("yt-dlp"));
         let local: Library = serde_json::from_value(json!({"directory": "test"}))?;
-        assert!(!local.youtube && local.catalog().is_err());
+        assert!(!local.youtube && local.cli().is_err());
         Ok(())
     }
 

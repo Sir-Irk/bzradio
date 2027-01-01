@@ -151,8 +151,13 @@ impl Player {
                 })
                 .await?;
             let total = tracks.len();
-            self.post_search(args, SearchKind::YouTube, tracks, total)
-                .await?;
+            if self.station.library.uses_api() {
+                self.post_search("", SearchKind::DataApi, tracks, total)
+                    .await?;
+            } else {
+                self.post_search(args, SearchKind::YouTube, tracks, total)
+                    .await?;
+            }
         } else {
             return Err("No match in the playlist.".into());
         }

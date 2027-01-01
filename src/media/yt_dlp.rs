@@ -1,5 +1,5 @@
 //! CLI-specific flags and output decoding stay inside this adapter.
-use super::{Catalog, PlaylistId, Result, SourceError, Video, VideoId};
+use super::{Catalog, PlaylistId, Result, SourceError, Suggestions, Track, Video, VideoId};
 use serde::Deserialize;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{process::Command, time::timeout};
@@ -158,22 +158,23 @@ impl YtDlp {
             parse_videos(&output.stdout)
         }
     }
+
+    pub(super) async fn playlist(&self, id: &PlaylistId) -> Result<Vec<Video>> {
+        self.fetch(&id.url(), true).await
+    }
 }
 
 impl Catalog for YtDlp {
-    async fn video(&self, id: &VideoId) -> Result<Video> {
+    async fn video(&self, id: &VideoId) -> Result<Track> {
         let mut videos = self.fetch(&id.url(), false).await?;
         if videos.len() != 1 || videos[0].id != *id {
             return Err("YouTube did not return the requested video.".into());
         }
-        Ok(videos.remove(0))
+        Ok(videos.remove(0).into_track())
     }
 
-    async fn playlist(&self, id: &PlaylistId) -> Result<Vec<Video>> {
-        self.fetch(&id.url(), true).await
-    }
-
-    async fn search(&self, query: &str) -> Result<Vec<Video>> {
+    async fn search(&self, query: &str) -> Result<Suggestions> {
+        let fetched = tokio::time::Instant::now();
         let mut target = format!("ytsearch10:{query}");
         if !query
             .split_whitespace()
@@ -181,7 +182,17 @@ impl Catalog for YtDlp {
         {
             target.push_str(" music");
         }
-        self.fetch(&target, false).await
+        let mut tracks = self
+            .fetch(&target, false)
+            .await?
+            .into_iter()
+            .map(Video::into_track)
+            .collect();
+        crate::radio::rank_youtube(query, &mut tracks);
+        Ok(Suggestions {
+            tracks,
+            fetched: Some(fetched),
+        })
     }
 }
 

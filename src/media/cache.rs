@@ -1,5 +1,5 @@
 //! One snapshot per server. Publish it only after both lists have loaded.
-use super::{Catalog, Library, PlaylistId, Result, Video};
+use super::{Library, PlaylistId, Result, Video};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
@@ -49,7 +49,7 @@ impl Snapshot {
 impl Library {
     async fn fetch_list(&self, id: Option<&PlaylistId>) -> Result<Vec<Video>> {
         match id {
-            Some(id) => self.catalog()?.playlist(id).await,
+            Some(id) => self.cli()?.playlist(id).await,
             None => Ok(Vec::new()),
         }
     }
@@ -59,7 +59,7 @@ impl Library {
         path: &Path,
         policy: CachePolicy,
     ) -> Result<(Snapshot, bool)> {
-        self.catalog()?;
+        self.cli()?;
         let sources = Playlists {
             music: self.playlist.as_ref().map(PlaylistId::url),
             commercials: self.commercials.as_ref().map(PlaylistId::url),
