@@ -45,10 +45,7 @@ async fn station_benchmark() -> Result<()> {
     station.radio.looping = false;
 
     fixture::exercise_controls(&station.radio.songs[0]).await?;
-    for kind in ["cold", "warm", "rotation", "local", "cli"] {
-        if std::env::var("ROTATION_ONLY").as_deref() == Ok("1") && kind != "rotation" {
-            continue;
-        }
+    for kind in std::env::var("BENCH_PHASES")?.split_whitespace() {
         fs::write("phase", kind)?;
         let mut previous = None;
         if kind == "rotation" {

@@ -1,9 +1,10 @@
 # BZRadio · Replacing yt-dlp in Rust
 
-**Status — stages 0–1 tested locally against `3f29af3`.** See the
-[offline results](YOUTUBE_RESULTS.md). A representative week of search demand
-and a permitted live replacement audio source remain open. Stage 2 has not
-started.
+**Status — Stage 2 tested offline on top of `5256319`.** See the
+[baseline and Stage 1 results](YOUTUBE_RESULTS.md) and
+[Stage 2 results](YOUTUBE_STAGE_2_RESULTS.md). A representative week of search
+demand and a permitted live replacement audio source remain open. Stage 3
+has not started.
 
 BZRadio serves one Discord server. Optimize for one
 active station playing continuously while people search, queue and refresh playlists. Preserve
@@ -116,19 +117,22 @@ Disabled stations reject links even with a warm cache.
 
 ### 2. Build the Rust client and failure handling
 
-- [ ] Add `src/youtube/` with one shared asynchronous HTTP client, connection reuse, small
+The [client](src/youtube/mod.rs) is internal. These limits apply to the
+new catalog transport. The station still uses the Stage 1 CLI adapters.
+
+- [x] Add `src/youtube/` with one shared asynchronous HTTP client, connection reuse, small
   Serde response types and a test transport. Declare reqwest directly and check the locked
   build against Rust 1.88. Keep credentials out of config examples, diagnostics and URLs in
   logs.
-- [ ] Bound queued work, body size, page count and total elapsed time. Start with at most two
+- [x] Bound queued work, body size, page count and total elapsed time. Start with at most two
   concurrent catalog requests so music and commercials can load together. Reserve separate
   capacity for playback. Keep queue edits in arrival order. Cancel outstanding page requests
   on refresh failure.
-- [ ] Use one retry budget per operation. For read timeouts or transient server errors, allow
+- [x] Use one retry budget per operation. For read timeouts or transient server errors, allow
   one retry with jitter inside the original deadline. Do not automatically retry search.
   Respect rate-limit waits, distinguish quota exhaustion from permission denial and reject
   malformed responses. Avoid nested retries in the HTTP client and player.
-- [ ] Start with 5 seconds total for an interactive lookup and 90 seconds for a full refresh.
+- [x] Start with 5 seconds total for an interactive lookup and 90 seconds for a full refresh.
   Make waits cancellable. Keep voice controls and track completion responsive through
   [the worker](src/bot/worker.rs). Never hold a station lock across network I/O.
 

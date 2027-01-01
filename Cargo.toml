@@ -13,6 +13,7 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-zon
 opus2 = "0.4.0"
 rand = "0.9"
 rapidfuzz = "0.5"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -20,7 +21,8 @@ url = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "signal"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+http = "1"
+tokio = { version = "1", features = ["net", "test-util"] }
 
 [profile.dev]
 debug = 1

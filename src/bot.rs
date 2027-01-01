@@ -402,6 +402,8 @@ pub struct Player {
     worker: Worker,
     shutdown: watch::Sender<bool>,
     voice: Option<(ChannelId, Arc<VoiceRuntimeHandle>)>,
+    #[cfg(test)]
+    offline_voice: Option<Box<dyn Fn(crate::radio::Track) -> Playback + Send + Sync>>,
     active: Option<Playback>,
     panel: Option<MessageId>,
     lists: VecDeque<list::Listing>,
@@ -429,6 +431,8 @@ impl Player {
             me,
             marker: "⚪".into(),
             voice: None,
+            #[cfg(test)]
+            offline_voice: None,
             active: None,
             panel: None,
             lists: VecDeque::new(),
@@ -440,6 +444,10 @@ impl Player {
     }
 
     pub async fn reply(&self, text: &str) {
+        #[cfg(test)]
+        if self.offline_voice.is_some() {
+            return;
+        }
         let body = CreateMessage::new().content(text.replace('@', "＠"));
         if let Err(err) = self
             .ctx
@@ -524,6 +532,10 @@ impl Player {
     }
 
     pub async fn user_channel(&self, user: UserId) -> Result<ChannelId> {
+        #[cfg(test)]
+        if self.offline_voice.is_some() {
+            return Ok(self.station.channel);
+        }
         let channel = self
             .ctx
             .http
@@ -664,6 +676,11 @@ impl Player {
     async fn start_after(&mut self, selection: Selection, delay: Duration) {
         self.stop_track().await;
         if *self.shutdown.borrow() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(start) = &self.offline_voice {
+            self.active = Some(start(self.radio.begin(selection)));
             return;
         }
         let Some((_, voice)) = &self.voice else {

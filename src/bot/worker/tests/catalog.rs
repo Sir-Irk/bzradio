@@ -288,3 +288,29 @@ async fn shutdown_kills_a_stalled_cli_without_warming_the_cache() -> Result<()> 
     assert_eq!(fs::read_to_string("calls")?, "video\nvideo\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_leave_prevents_a_pending_play_from_rejoining() -> Result<()> {
+    if !in_fixture("explicit_leave_prevents_a_pending_play_from_rejoining")? {
+        return Ok(());
+    }
+    let (mut p, tx) = player()?;
+    p.offline_voice = Some(Box::new(|_| panic!("stale start")));
+    p.station.library.youtube = true;
+    fs::write("stall", [])?;
+    let leave = async {
+        wait_for_lookup().await;
+        tx.try_send(Input::Command(request("leave", ""))).unwrap();
+        drop(tx.reserve_many(CAPACITY).await.unwrap());
+        fs::write("resume", [])
+    };
+    let (result, released) = time::timeout(Duration::from_secs(3), async {
+        tokio::join!(p.command(request("play", LINK)), leave)
+    })
+    .await?;
+    released?;
+    assert_eq!(result?, "");
+    assert!(p.start_cancelled() && p.voice.is_none() && !p.playing());
+    assert_eq!(fs::read_to_string("calls")?, "video\n");
+    Ok(())
+}

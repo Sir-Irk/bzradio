@@ -23,6 +23,9 @@ mod display;
 mod media;
 mod radio;
 mod stream;
+// Compiled now, constructed only when a catalog adapter opts in.
+#[cfg_attr(not(test), allow(dead_code))]
+mod youtube;
 
 use std::{env, error::Error, fs, path::Path, time::Duration};
 

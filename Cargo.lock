@@ -124,11 +124,13 @@ version = "0.1.0"
 dependencies = [
  "discordrs",
  "hound",
+ "http",
  "icu_normalizer",
  "jiff",
  "opus2",
  "rand 0.9.5",
  "rapidfuzz",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

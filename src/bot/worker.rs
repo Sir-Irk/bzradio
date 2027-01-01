@@ -557,4 +557,5 @@ mod tests {
 
     #[cfg(unix)]
     mod catalog;
+    mod http;
 }

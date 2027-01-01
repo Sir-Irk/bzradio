@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path.cwd()
 HERE = Path(__file__).resolve().parent
 BASE = "3f29af3b114013a851928ca25d60f353ab00a575"
+STAGE1 = "5256319f197b1e211ffe5f3215c97874161adc2c"
 
 
 def replace(path, old, new):
@@ -38,8 +39,9 @@ def build(version, dest):
             "radio.example.json",
             "assets/branding/record.png",
         ]
-        if version == "before":
-            archive = subprocess.check_output(["git", "archive", BASE, "src", *files])
+        if version in ("before", "stage1"):
+            ref = BASE if version == "before" else STAGE1
+            archive = subprocess.check_output(["git", "archive", ref, "src", *files])
             subprocess.run(["tar", "-x", "-C", src], input=archive, check=True)
         else:
             shutil.copytree("src", src / "src")
@@ -59,7 +61,7 @@ def build(version, dest):
             "let mut speaking = false;",
             "voice.opened.set(Some(Instant::now())); let mut speaking = false;",
         )
-        if version == "after":
+        if version != "before":
             play = play.replace("    provider: Option<Provider>,\n", "").replace(
                 "Stream::open(track, provider)",
                 "Stream::open(track, Some(Provider::default()))",
@@ -80,7 +82,7 @@ def build(version, dest):
         )
         worker = src / "src/bot/worker.rs"
         measure = (HERE / "measure.rs").read_text()
-        if version == "after":
+        if version != "before":
             measure = measure.replace(
                 '"PLfixture123".into()', '"PLfixture123".to_owned().try_into()?'
             )
@@ -252,7 +254,7 @@ exec "$FFMPEG" "$@"
             FFMPEG=shutil.which("ffmpeg"),
             BASE=base,
             SAMPLES=str(n),
-            ROTATION_ONLY="1" if args.rotation_only else "0",
+            BENCH_PHASES=" ".join(args.phases),
             HOME=tmp,
             XDG_CACHE_HOME=tmp,
             PYTHONDONTWRITEBYTECODE="1",
@@ -317,10 +319,9 @@ def report(version, stats, n):
         )
     assert not stats["errors"]
     assert all(len(values) == n for values in stats["samples"].values())
-    phases = (
-        ["rotation"] if args.rotation_only else ["cold", "warm", "rotation", "local"]
-    )
-    for phase in phases:
+    for phase in args.phases:
+        if phase == "cli":
+            continue
         expected = (
             n if phase == "cold" or (phase == "warm" and version == "before") else 0
         )
@@ -336,22 +337,38 @@ def report(version, stats, n):
             == stats["http"][phase, "audio"]
             == (0 if phase == "local" else audio)
         )
-    assert stats["starts"]["cli metadata"] == (0 if args.rotation_only else n)
+    assert stats["starts"]["cli metadata"] == (n if "cli" in args.phases else 0)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("versions", choices=["before", "after", "both"])
+    parser.add_argument(
+        "versions", choices=["before", "after", "both", "stage1-vs-after"]
+    )
     parser.add_argument("--samples", type=int, default=100, help="samples per block")
     parser.add_argument("--blocks", type=int, default=1)
     parser.add_argument("--delay-ms", type=float, default=0)
-    parser.add_argument(
+    fixtures = parser.add_mutually_exclusive_group()
+    fixtures.add_argument(
         "--rotation-only",
-        action="store_true",
+        dest="phases",
+        action="store_const",
+        const=["rotation"],
         help="repeat the gap check without URL, CLI or local timings",
     )
+    fixtures.add_argument(
+        "--playback-only",
+        dest="phases",
+        action="store_const",
+        const=["rotation", "local"],
+        help="compare rotation and local playback without URL or CLI timings",
+    )
+    parser.set_defaults(phases=["cold", "warm", "rotation", "local", "cli"])
     args = parser.parse_args()
-    versions = ["before", "after"] if args.versions == "both" else [args.versions]
+    versions = {
+        "both": ["before", "after"],
+        "stage1-vs-after": ["stage1", "after"],
+    }.get(args.versions, [args.versions])
     with tempfile.TemporaryDirectory() as tmp:
         stats = {}
         for v in versions:
