@@ -1,12 +1,12 @@
 # BZRadio · Replacing yt-dlp in Rust
 
-**Status — Stage 4 tested offline on top of `165be37`.** See the
+**Status — Stage 5 tested offline on top of `ad2a1ac`.** See the
 [baseline and Stage 1 results](YOUTUBE_RESULTS.md),
 [Stage 2 results](YOUTUBE_STAGE_2_RESULTS.md),
-[Stage 3 results](YOUTUBE_STAGE_3_RESULTS.md) and
-[Stage 4 results](YOUTUBE_STAGE_4_RESULTS.md). A representative week of search
-demand and a permitted live replacement audio source remain open. Stage 5
-has not started.
+[Stage 3 results](YOUTUBE_STAGE_3_RESULTS.md),
+[Stage 4 results](YOUTUBE_STAGE_4_RESULTS.md) and
+[Stage 5 results](YOUTUBE_STAGE_5_RESULTS.md). A representative week of search
+demand, an authorized live feed and audible listener verification remain open.
 
 BZRadio serves one Discord server. Optimize for one
 active station playing continuously while people search, queue and refresh playlists. Preserve
@@ -207,7 +207,13 @@ across both.
 
 ### 5. Stream authorized audio in Rust
 
-- [ ] Open the selected source just before playback. Feed a bounded byte stream to FFmpeg's
+The checks below cover the [generated loopback fixture](YOUTUBE_STAGE_5_RESULTS.md)
+only. The station and fake voice sink exercised exact recordings and scripted
+faults. All 1,008 timed Rust starts succeeded. Rotation send p95 fell 8.9%.
+Skip next-source preparation because opening did not dominate gaps. Live
+qualification and the release scorecard remain open.
+
+- [x] Open the selected source just before playback. Feed a bounded byte stream to FFmpeg's
   pipe input. Keep the local file path separate, 48 kHz stereo PCM, 20 ms Opus frames and DAVE
   checks. Pause must stop upstream reads once buffers fill. Never buffer a whole track.
 - [ ] If source opening dominates measured gaps, test preparing one next source using
@@ -215,10 +221,10 @@ across both.
   Recheck the selected ID before use. Discard obsolete work on a queue change, shuffle, skip,
   loop change or leave. Keep this optimization only if it improves gaps without extra playback
   failures or wasted quota.
-- [ ] Give the playback task ownership of the producer, decoder and diagnostic drain. Cancel
+- [x] Give the playback task ownership of the producer, decoder and diagnostic drain. Cancel
   and reap them on skip, leave, voice loss and shutdown. Distinguish genuine end of stream
   from a truncated body, stalled source, empty audio and decoder failure.
-- [ ] Preserve the [startup retry](src/stream.rs) and [station recovery](src/bot.rs) rules.
+- [x] Preserve the [startup retry](src/stream.rs) and [station recovery](src/bot.rs) rules.
   Allow one transient retry after two seconds only before any audio is sent. Never restart a
   partially heard song. Skip unavailable tracks, respect rate limits and retain the
   internal-error stop. Keep commercial credit tied to actual audio sent.
