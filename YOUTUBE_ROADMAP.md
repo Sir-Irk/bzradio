@@ -1,11 +1,12 @@
 # BZRadio · Replacing yt-dlp in Rust
 
-**Status — Stage 5 tested offline on top of `ad2a1ac`.** See the
+**Status — Stage 6 offline qualification on top of `cc69c94`. Keep yt-dlp.** See the
 [baseline and Stage 1 results](YOUTUBE_RESULTS.md),
 [Stage 2 results](YOUTUBE_STAGE_2_RESULTS.md),
 [Stage 3 results](YOUTUBE_STAGE_3_RESULTS.md),
-[Stage 4 results](YOUTUBE_STAGE_4_RESULTS.md) and
-[Stage 5 results](YOUTUBE_STAGE_5_RESULTS.md). A representative week of search
+[Stage 4 results](YOUTUBE_STAGE_4_RESULTS.md),
+[Stage 5 results](YOUTUBE_STAGE_5_RESULTS.md) and
+[Stage 6 results](YOUTUBE_STAGE_6_RESULTS.md). A representative week of search
 demand, an authorized live feed and audible listener verification remain open.
 
 BZRadio serves one Discord server. Optimize for one
@@ -209,7 +210,8 @@ across both.
 
 The checks below cover the [generated loopback fixture](YOUTUBE_STAGE_5_RESULTS.md)
 only. The station and fake voice sink exercised exact recordings and scripted
-faults. All 1,008 timed Rust starts succeeded. Rotation send p95 fell 8.9%.
+faults. All 1,008 timed Rust starts succeeded. Rotation send p95 fell 8.9%
+against a curl audio stub.
 Skip next-source preparation because opening did not dominate gaps. Live
 qualification and the release scorecard remain open.
 
@@ -236,11 +238,22 @@ listener in an authorized test channel before promotion.
 
 ### 6. Qualify on the target container and retire the CLI
 
+- [x] Compare the real yt-dlp executable on generated loopback audio with
+  the injected Rust path on the host. [Stage 6](YOUTUBE_STAGE_6_RESULTS.md)
+  verified exact PCM and 100 samples per fixture on both paths. Rotation
+  first-send p95 fell 63.9%, but local first-send p95 rose 10.93 ms.
+  The strict no-regression check failed. These data exclude live resolution.
+- [x] Exercise the one-station soak driver locally. A six-minute smoke
+  run completed 1,509 healthy starts plus scripted faults. The 24-hour
+  resource check remains open.
 - [ ] Run the scorecard below on the target container when available. Use an isolated test
   station and separate credentials. Compare providers on the same permitted inputs. Avoid
   duplicating live search or audio traffic for measurement.
-- [ ] Rehearse rollback with an isolated copy. Keep the previous release, configuration and
-  compatible snapshot available. Switch the single station when its queue is empty and
+- [x] Rehearse rollback in isolation. The [rehearsal](YOUTUBE_STAGE_6_RESULTS.md#rollback-rehearsal)
+  restored Stage 4 and Stage 5 executables, disposable configurations and
+  matching v2 snapshots with v3 preserved.
+- [ ] Keep the previous release, configuration and compatible snapshot
+  available. Switch the single station when its queue is empty and
   playback has stopped. [run.sh](run.sh) can keep an unchanged binary running after a config
   edit, so verify the active provider after a controlled restart. Restarts clear in-memory
   queues.
