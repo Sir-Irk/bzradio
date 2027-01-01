@@ -354,6 +354,7 @@ pub async fn serve(token: &str, mentions_only: bool) -> Result<()> {
 }
 
 struct Playback {
+    stop: watch::Sender<bool>,
     task: JoinHandle<Result<()>>,
     pause: watch::Sender<bool>,
     position: watch::Receiver<Duration>,
@@ -424,6 +425,8 @@ pub struct Player {
     voice: Option<(ChannelId, Arc<VoiceRuntimeHandle>)>,
     #[cfg(test)]
     offline_voice: Option<Box<dyn Fn(crate::radio::Track) -> Playback + Send + Sync>>,
+    #[cfg(test)]
+    generated: Option<(Arc<stream::feed::Feed>, Arc<stream::probe::Probe>)>,
     active: Option<Playback>,
     panel: Option<MessageId>,
     // The injected catalog has no Discord publication path. Its message
@@ -456,6 +459,8 @@ impl Player {
             voice: None,
             #[cfg(test)]
             offline_voice: None,
+            #[cfg(test)]
+            generated: None,
             active: None,
             panel: None,
             offline_messages: Default::default(),
@@ -482,7 +487,7 @@ impl Player {
             return;
         }
         #[cfg(test)]
-        if self.offline_voice.is_some() {
+        if self.offline_voice.is_some() || self.generated.is_some() {
             return;
         }
         let body = CreateMessage::new().content(text.replace('@', "＠"));
@@ -570,7 +575,7 @@ impl Player {
 
     pub async fn user_channel(&self, user: UserId) -> Result<ChannelId> {
         #[cfg(test)]
-        if self.offline_voice.is_some() {
+        if self.offline_voice.is_some() || self.generated.is_some() {
             return Ok(self.station.channel);
         }
         let channel = self
@@ -594,6 +599,10 @@ impl Player {
     pub async fn join(&mut self, channel: ChannelId) -> Result<()> {
         if *self.shutdown.borrow() {
             return Err("Player stopped.".into());
+        }
+        #[cfg(test)]
+        if self.generated.is_some() {
+            return Ok(());
         }
         if self.voice.is_some() {
             return Ok(());
@@ -662,12 +671,15 @@ impl Player {
 
     async fn stop_track(&mut self) {
         if let Some(mut active) = self.active.take() {
-            active.task.abort();
+            if active.stop.send(true).is_err() {
+                // Already finished or a test double with no cancellation listener.
+                active.task.abort();
+            }
             let _ = (&mut active.task).await;
             self.stopped_at = *active.position.borrow();
             self.radio.finish(self.stopped_at);
             if let Some((_, voice)) = &self.voice {
-                let _ = stream::silence(voice).await;
+                let _ = stream::silence(voice.as_ref()).await;
             }
         }
     }
@@ -720,31 +732,61 @@ impl Player {
             self.active = Some(start(self.radio.begin(selection)));
             return;
         }
-        let Some((_, voice)) = &self.voice else {
-            return;
+        let library = &self.station.library;
+        let (pause, paused) = watch::channel(false);
+        let (position_tx, position) = watch::channel(Duration::ZERO);
+        let (stop, stopping) = watch::channel(false);
+        let controls = stream::Controls {
+            paused,
+            position: position_tx,
+            stop: stopping,
+            shutdown: self.shutdown.subscribe(),
         };
+        let voice = self.voice.as_ref().map(|(_, handle)| handle.clone());
+        #[cfg(test)]
+        let generated = self.generated.clone();
+        #[cfg(test)]
+        let injected = generated.is_some();
+        #[cfg(not(test))]
+        let injected = false;
+        if voice.is_none() && !injected {
+            return;
+        }
         let track = self.radio.begin(selection);
-        if track.api_fetched.is_some() {
+        if track.api_fetched.is_some() && !injected {
             log_error!("Offline catalog entries have no playback provider.");
             return;
         }
-        let (pause, paused) = watch::channel(false);
-        let (position_tx, position) = watch::channel(Duration::ZERO);
-        let task = tokio::spawn(stream::play(
-            Arc::clone(voice),
-            track,
-            self.station
-                .library
-                .youtube
-                .then_some(self.station.library.provider),
-            paused,
-            position_tx,
-            delay,
-        ));
+        let provider = library.youtube.then_some(library.provider);
+        let task = tokio::spawn(async move {
+            #[cfg(test)]
+            if let Some((feed, sink)) = generated {
+                if provider.is_none() && matches!(track.source, Source::Youtube(_)) {
+                    return Err("YouTube is disabled for this station.".into());
+                }
+                return stream::play(
+                    sink.as_ref(),
+                    track,
+                    stream::Input::Generated(feed),
+                    controls,
+                    delay,
+                )
+                .await;
+            }
+            stream::play(
+                voice.unwrap().as_ref(),
+                track,
+                stream::Input::Station(provider),
+                controls,
+                delay,
+            )
+            .await
+        });
         self.active = Some(Playback {
             task,
             pause,
             position,
+            stop,
         });
         self.show(PanelUpdate::TrackStart).await;
     }
@@ -864,6 +906,12 @@ impl Player {
         let delay = if let Err(err) = outcome {
             log_error!("Playback failed: {err}");
             let connected = self.voice.as_ref().is_some_and(|(_, v)| v.is_playable());
+            #[cfg(test)]
+            let connected = connected
+                || self
+                    .generated
+                    .as_ref()
+                    .is_some_and(|(_, sink)| !*sink.disconnected.borrow());
             let source = err.downcast_ref::<SourceError>();
             let Some(delay) = self.failures.skip_delay(source, &self.radio, connected) else {
                 if !connected {

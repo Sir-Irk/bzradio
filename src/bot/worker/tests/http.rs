@@ -1,5 +1,6 @@
 //! Keep the real worker, commands and playback ownership. Only voice
 //! authorization and the audio sink are simulated.
+mod audio;
 mod playlist;
 use super::*;
 use crate::youtube::{
@@ -33,6 +34,7 @@ pub(super) fn offline_voice(player: &mut Player) -> mpsc::UnboundedReceiver<Play
             })
             .unwrap();
         Playback {
+            stop: Default::default(),
             pause,
             position,
             task: tokio::spawn(async move {

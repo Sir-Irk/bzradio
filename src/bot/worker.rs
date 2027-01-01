@@ -448,6 +448,7 @@ mod tests {
         let me = player.me;
         let (position_tx, position) = watch::channel(Duration::from_secs(12));
         player.active = Some(Playback {
+            stop: Default::default(),
             task: tokio::spawn(std::future::pending()),
             pause: watch::Sender::default(),
             position,
@@ -481,6 +482,7 @@ mod tests {
         let (pause, _) = watch::channel(false);
         let (position_tx, position) = watch::channel(Duration::from_secs(10));
         player.active = Some(Playback {
+            stop: Default::default(),
             task: tokio::spawn(async { Ok(()) }),
             pause,
             position,

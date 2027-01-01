@@ -195,6 +195,7 @@ mod tests {
         let next = player.radio.advance(true).unwrap();
         player.radio.begin(next);
         player.active = Some(Playback {
+            stop: Default::default(),
             task: tokio::spawn(std::future::pending()),
             pause: Default::default(),
             position: tokio::sync::watch::channel(Duration::ZERO).1,

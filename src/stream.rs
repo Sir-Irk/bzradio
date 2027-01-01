@@ -1,5 +1,5 @@
-//! Decode one frame at a time. Pausing stops reads, applying backpressure to
-//! FFmpeg and yt-dlp. Dropping the stream stops both child processes.
+//! One playback task owns the byte producer, decoder, stderr drains and Opus
+//! encoder. Only pull input while decoding the next frame.
 use crate::{
     Result,
     media::{self, Provider, SourceError, VideoId},
@@ -7,78 +7,88 @@ use crate::{
 };
 use discordrs::{VoiceRuntimeHandle, VoiceSpeakingFlags};
 use opus2::{Application, Bitrate, Channels, Encoder};
-use std::{process::Stdio, sync::Arc, time::Duration};
+#[cfg(test)]
+use std::sync::Arc;
+use std::{process::Stdio, time::Duration};
 use tokio::{
     io::AsyncReadExt,
     process::{Child, ChildStdout, Command},
     sync::watch,
-    task::JoinHandle,
+    task::JoinSet,
     time,
 };
+
+#[cfg(test)]
+pub(crate) mod feed;
+#[cfg(test)]
+pub(crate) mod loopback;
+#[cfg(test)]
+pub(crate) mod probe;
 
 const PERIOD: Duration = Duration::from_millis(20);
 const SAMPLES: usize = 960 * 2;
 
-// Drain stderr concurrently so a noisy child cannot block its stdout pipe.
-// Keep only a small tail for classification, never a full log or signed URLs.
-fn diagnostics(child: &mut Child) -> Result<JoinHandle<Vec<u8>>> {
-    let mut stderr = child.stderr.take().ok_or("missing diagnostic pipe")?;
-    Ok(tokio::spawn(async move {
-        let mut tail = Vec::new();
-        let mut buf = [0; 2048];
-        while let Ok(n) = stderr.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            tail.extend_from_slice(&buf[..n]);
-            if tail.len() > 8192 {
-                tail.drain(..tail.len() - 8192);
-            }
-        }
-        tail
-    }))
+pub(crate) enum Input {
+    Station(Option<Provider>),
+    #[cfg(test)]
+    Generated(Arc<feed::Feed>),
 }
 
-// The owner of the byte pipe also owns its kill-on-drop producer. Dropping
-// playback while opening, reading or paused cancels the producer and decoder.
-struct AudioSource {
+// Each JoinSet owns one drain and aborts it on exceptional drop. Normal
+// cancellation explicitly waits for both the child and its drain.
+struct Process {
     child: Child,
-    errors: JoinHandle<Vec<u8>>,
+    errors: JoinSet<Vec<u8>>,
 }
 
-impl AudioSource {
-    fn open(provider: Provider, id: &VideoId) -> Result<(Self, Stdio)> {
-        let mut child = match provider {
-            Provider::YtDlp => media::youtube()
-                .args([
-                    "--no-playlist",
-                    "-f",
-                    "bestaudio/best",
-                    "-o",
-                    "-",
-                    "--",
-                    &id.url(),
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?,
-        };
-        let pipe = child
-            .stdout
-            .take()
-            .ok_or("missing media stream")?
-            .try_into()?;
-        let errors = diagnostics(&mut child)?;
-        Ok((Self { child, errors }, pipe))
+impl Process {
+    fn spawn(cmd: &mut Command) -> Result<Self> {
+        let mut child = cmd
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let mut errors = JoinSet::new();
+        errors.spawn(async move {
+            let mut tail = Vec::with_capacity(8192);
+            let mut buf = [0; 2048];
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                tail.drain(..(tail.len() + n).saturating_sub(8192));
+                tail.extend_from_slice(&buf[..n]);
+            }
+            tail
+        });
+        Ok(Self { child, errors })
     }
 
-    async fn finish(mut self, decoded: bool) -> Result<()> {
+    async fn detail(&mut self) -> Result<Vec<u8>> {
+        Ok(self
+            .errors
+            .join_next()
+            .await
+            .ok_or("missing diagnostics")??)
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        if self.child.id().is_some() {
+            let _ = self.child.start_kill();
+            self.child.wait().await?;
+        }
+        self.errors.shutdown().await;
+        Ok(())
+    }
+
+    async fn finish_source(&mut self, decoded: bool) -> Result<()> {
         match time::timeout(Duration::from_secs(2), self.child.wait()).await {
             Ok(status) => {
                 if status?.success() {
                     return Ok(());
                 }
-                let detail = self.errors.await?;
+                let detail = self.detail().await?;
                 if decoded || !String::from_utf8_lossy(&detail).contains("Broken pipe") {
                     return Err(media::youtube_problem(&detail).into());
                 }
@@ -92,79 +102,166 @@ impl AudioSource {
     }
 }
 
+async fn extractor(provider: Provider, id: &VideoId) -> Result<(Process, Stdio)> {
+    let mut child = match provider {
+        Provider::YtDlp => Process::spawn(media::youtube().args([
+            "--no-playlist",
+            "-f",
+            "bestaudio/best",
+            "-o",
+            "-",
+            "--",
+            &id.url(),
+        ]))?,
+    };
+    match child.child.stdout.take().expect("piped stdout").try_into() {
+        Ok(pipe) => Ok((child, pipe)),
+        Err(e) => {
+            child.stop().await?;
+            Err(e.into())
+        }
+    }
+}
+
+#[cfg(test)]
+type Pump = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
 struct Stream {
-    input: Option<AudioSource>,
-    decoder_errors: JoinHandle<Vec<u8>>,
-    decoder: Child,
+    input: Option<Process>,
+    #[cfg(test)]
+    pump: Option<Pump>,
+    decoder: Process,
     pcm: ChildStdout,
     encoder: Encoder,
 }
 
 impl Stream {
-    fn open(track: &Track, provider: Option<Provider>) -> Result<Self> {
+    async fn open(track: &Track, input: &Input) -> Result<Self> {
+        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio)?;
+        encoder.set_bitrate(Bitrate::Bits(96_000))?;
         let mut cmd = Command::new("ffmpeg");
-        cmd.kill_on_drop(true)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .args([
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-threads",
-                "1",
-            ]);
-        let input = match &track.source {
-            Source::File(path) => {
+        cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+        ]);
+        let mut cli = None;
+        #[cfg(test)]
+        let mut recording = None;
+        match (&track.source, input) {
+            (Source::File(path), _) => {
                 cmd.stdin(Stdio::null())
                     .args(["-protocol_whitelist", "file", "-i"])
                     .arg(path);
-                None
             }
-            Source::Youtube(id) => {
-                let provider = provider.ok_or("YouTube is disabled for this station.")?;
-                let (source, pipe) = AudioSource::open(provider, id)?;
+            (Source::Youtube(id), source) => {
+                let pipe = match source {
+                    #[cfg(test)]
+                    Input::Generated(feed) => {
+                        recording = Some((feed.clone(), feed.open(id).await?));
+                        Stdio::piped()
+                    }
+                    Input::Station(provider) => {
+                        if track.api_fetched.is_some() {
+                            return Err(SourceError::Unavailable(
+                                "No audio provider for API tracks.",
+                            )
+                            .into());
+                        }
+                        let provider = provider.ok_or("YouTube is disabled for this station.")?;
+                        let (process, pipe) = extractor(provider, id).await?;
+                        cli = Some(process);
+                        pipe
+                    }
+                };
                 cmd.stdin(pipe)
                     .args(["-protocol_whitelist", "pipe", "-i", "pipe:0"]);
-                Some(source)
+            }
+        }
+        let mut decoder = match Process::spawn(cmd.args([
+            "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1",
+        ])) {
+            Ok(process) => process,
+            Err(e) => {
+                if let Some(mut input) = cli {
+                    input.stop().await?;
+                }
+                return Err(e);
             }
         };
-        let mut decoder = cmd
-            .args([
-                "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1",
-            ])
-            .spawn()?;
-        let decoder_errors = diagnostics(&mut decoder)?;
-        let pcm = decoder.stdout.take().ok_or("missing PCM output")?;
-        let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio)?;
-        encoder.set_bitrate(Bitrate::Bits(96_000))?;
+        let pcm = decoder.child.stdout.take().expect("piped PCM");
+        #[cfg(test)]
+        let pump = recording.map(|(feed, body)| {
+            feed.decoder.send_replace(decoder.child.id());
+            let stdin = decoder.child.stdin.take().expect("piped audio");
+            Box::pin(feed.pump(body, stdin)) as Pump
+        });
         Ok(Self {
-            input,
+            input: cli,
+            #[cfg(test)]
+            pump,
             decoder,
-            decoder_errors,
             pcm,
             encoder,
         })
+    }
+
+    async fn close(mut self) -> Result<()> {
+        #[cfg(test)]
+        self.pump.take();
+        drop(self.pcm);
+        let producer = async {
+            if let Some(input) = &mut self.input {
+                input.stop().await?;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (decoder, producer) = tokio::join!(self.decoder.stop(), producer);
+        decoder.and(producer)
+    }
+
+    async fn read(&mut self, bytes: &mut [u8]) -> Result<usize> {
+        #[cfg(test)]
+        if let Some(pump) = &mut self.pump {
+            tokio::select! {
+                biased;
+                result = pump => {
+                    self.pump = None;
+                    result?;
+                }
+                read = self.pcm.read(bytes) => {
+                    let n = read?;
+                    if n == 0 {
+                        return Err(SourceError::Unavailable("FFmpeg stopped before the recording ended.").into());
+                    }
+                    return Ok(n);
+                }
+            }
+        }
+        Ok(self.pcm.read(bytes).await?)
     }
 
     async fn next(&mut self) -> Result<Option<Vec<u8>>> {
         let mut bytes = [0; SAMPLES * 2];
         let mut used = 0;
         while used < bytes.len() {
-            let read = self.pcm.read(&mut bytes[used..]).await?;
+            let read = self.read(&mut bytes[used..]).await?;
             if read == 0 {
                 break;
             }
             used += read;
         }
         if used == 0 {
-            let decoded = self.decoder.wait().await?;
+            let decoded = self.decoder.child.wait().await?;
             // An empty pipe also makes FFmpeg fail. Report the producer's error first.
-            if let Some(input) = self.input.take() {
-                input.finish(decoded.success()).await?;
+            if let Some(input) = &mut self.input {
+                input.finish_source(decoded.success()).await?;
             }
             if !decoded.success() {
-                let detail = (&mut self.decoder_errors).await?;
+                let detail = self.decoder.detail().await?;
                 let message = if String::from_utf8_lossy(&detail).contains("matches no streams") {
                     "This source contains no audio track."
                 } else {
@@ -182,40 +279,117 @@ impl Stream {
     }
 }
 
-pub async fn silence(voice: &VoiceRuntimeHandle) -> Result<()> {
-    for _ in 0..5 {
-        voice.send_opus_frame(&[0xf8, 0xff, 0xfe], PERIOD).await?;
-        time::sleep(PERIOD).await;
+pub(crate) trait Voice {
+    async fn lost(&self) {
+        std::future::pending::<()>().await;
     }
-    voice.set_speaking(VoiceSpeakingFlags::default(), 0)?;
-    Ok(())
+    async fn ready(&self) -> Result<()>;
+    fn speaking(&self, active: bool) -> Result<()>;
+    async fn send(&self, frame: &[u8]) -> Result<()>;
+    #[cfg(test)]
+    fn opened(&self) {}
 }
 
-pub async fn play(
-    voice: Arc<VoiceRuntimeHandle>,
+impl Voice for VoiceRuntimeHandle {
+    async fn lost(&self) {
+        // The voice runtime owns the only sender, including while paused.
+        let mut state = self.subscribe();
+        while state.changed().await.is_ok() {}
+    }
+    async fn ready(&self) -> Result<()> {
+        if !self.is_playable() {
+            time::timeout(Duration::from_secs(30), self.wait_until_playable())
+                .await
+                .map_err(|_| "waiting for DAVE keys timed out")??;
+        }
+        Ok(())
+    }
+
+    fn speaking(&self, active: bool) -> Result<()> {
+        let flags = if active {
+            VoiceSpeakingFlags::MICROPHONE
+        } else {
+            VoiceSpeakingFlags::default()
+        };
+        self.set_speaking(flags, 0)?;
+        Ok(())
+    }
+
+    async fn send(&self, frame: &[u8]) -> Result<()> {
+        let dave = self.dave_status();
+        if !dave.ready || dave.protocol_version == 0 || !dave.can_send_audio() {
+            return Err("DAVE session unavailable".into());
+        }
+        self.send_opus_frame(frame, PERIOD).await?;
+        Ok(())
+    }
+}
+
+pub async fn silence(voice: &impl Voice) -> Result<()> {
+    for _ in 0..5 {
+        voice.send(&[0xf8, 0xff, 0xfe]).await?;
+        time::sleep(PERIOD).await;
+    }
+    voice.speaking(false)
+}
+
+pub(crate) struct Controls {
+    pub paused: watch::Receiver<bool>,
+    pub position: watch::Sender<Duration>,
+    pub stop: watch::Receiver<bool>,
+    pub shutdown: watch::Receiver<bool>,
+}
+
+impl Controls {
+    async fn cancelled(&self, voice: &impl Voice) {
+        let mut stop = self.stop.clone();
+        let mut shutdown = self.shutdown.clone();
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => {}
+            _ = shutdown.wait_for(|s| *s) => {}
+            _ = voice.lost() => {}
+        }
+    }
+}
+
+pub(crate) async fn play(
+    voice: &impl Voice,
     track: Track,
-    provider: Option<Provider>,
-    paused: watch::Receiver<bool>,
-    position: watch::Sender<Duration>,
+    input: Input,
+    controls: Controls,
     delay: Duration,
 ) -> Result<()> {
-    play_with_retry(&track.source, &position, delay, || {
-        play_once(&voice, &track, provider, paused.clone(), &position)
-    })
+    play_with_retry(
+        &track.source,
+        &controls.position,
+        delay,
+        || controls.cancelled(voice),
+        || play_once(voice, &track, &input, &controls),
+    )
     .await
+}
+
+async fn wait(delay: Duration, cancelled: impl Future<Output = ()>) -> Result<()> {
+    if !delay.is_zero() {
+        tokio::select! {
+            biased;
+            _ = cancelled => return Err("player stopped".into()),
+            _ = time::sleep(delay) => {}
+        }
+    }
+    Ok(())
 }
 
 // Both waits belong to the cancellable audio task. The station worker stays
 // responsive to skip, leave, disconnect and shutdown throughout an outage.
-async fn play_with_retry<F: Future<Output = Result<()>>>(
+async fn play_with_retry<F: Future<Output = Result<()>>, C: Future<Output = ()>>(
     source: &Source,
     position: &watch::Sender<Duration>,
     delay: Duration,
+    cancelled: impl Fn() -> C,
     mut attempt: impl FnMut() -> F,
 ) -> Result<()> {
-    if !delay.is_zero() {
-        time::sleep(delay).await;
-    }
+    wait(delay, cancelled()).await?;
     let result = attempt().await;
     if let Err(err) = &result
         && matches!(source, Source::Youtube(_))
@@ -226,65 +400,82 @@ async fn play_with_retry<F: Future<Output = Result<()>>>(
         )
     {
         log_error!("Could not start track: {err} Retrying once in 2 seconds.");
-        time::sleep(Duration::from_secs(2)).await;
+        wait(Duration::from_secs(2), cancelled()).await?;
         return attempt().await;
     }
     result
 }
 
 async fn play_once(
-    voice: &VoiceRuntimeHandle,
+    voice: &impl Voice,
     track: &Track,
-    provider: Option<Provider>,
+    input: &Input,
+    controls: &Controls,
+) -> Result<()> {
+    let mut stream = tokio::select! {
+        biased;
+        _ = controls.cancelled(voice) => return Err("player stopped".into()),
+        result = Stream::open(track, input) => result?,
+    };
+    #[cfg(test)]
+    voice.opened();
+    let result = tokio::select! {
+        biased;
+        _ = controls.cancelled(voice) => Err("player stopped".into()),
+        result = render(voice, &mut stream, controls.paused.clone(), &controls.position) => result,
+    };
+    stream.close().await?;
+    result
+}
+
+async fn render(
+    voice: &impl Voice,
+    stream: &mut Stream,
     mut paused: watch::Receiver<bool>,
     position: &watch::Sender<Duration>,
 ) -> Result<()> {
-    let mut stream = Stream::open(track, provider)?;
     let mut speaking = false;
     let mut elapsed = Duration::ZERO;
     let mut clock = time::interval(PERIOD);
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
-        if *paused.borrow() {
-            if speaking {
-                silence(voice).await?;
-                speaking = false;
+        // Keep a partially read frame and its producer alive but unpolled
+        // during pause. Only active read time counts toward the deadline.
+        let next = stream.next();
+        tokio::pin!(next);
+        let mut remaining = Duration::from_secs(35);
+        let frame = loop {
+            if *paused.borrow_and_update() {
+                if speaking {
+                    silence(voice).await?;
+                    speaking = false;
+                }
+                paused
+                    .wait_for(|p| !*p)
+                    .await
+                    .map_err(|_| "player stopped")?;
             }
-            paused
-                .wait_for(|p| !*p)
-                .await
-                .map_err(|_| "player stopped")?;
-        }
-        let frame = time::timeout(Duration::from_secs(35), stream.next())
-            .await
-            .map_err(|_| SourceError::Retryable("The audio source timed out."))??;
+            let start = time::Instant::now();
+            tokio::select! {
+                biased;
+                changed = paused.changed() => {
+                    changed.map_err(|_| "player stopped")?;
+                    remaining = remaining.saturating_sub(start.elapsed());
+                }
+                result = time::timeout(remaining, &mut next) => {
+                    break result.map_err(|_| SourceError::Retryable("The audio source timed out."))??;
+                }
+            }
+        };
         let Some(frame) = frame else { break };
-        if *paused.borrow() {
-            if speaking {
-                silence(voice).await?;
-                speaking = false;
-            }
-            paused
-                .wait_for(|p| !*p)
-                .await
-                .map_err(|_| "player stopped")?;
-        }
-        if !voice.is_playable() {
-            time::timeout(Duration::from_secs(30), voice.wait_until_playable())
-                .await
-                .map_err(|_| "waiting for DAVE keys timed out")??;
-        }
+        voice.ready().await?;
         if !speaking {
-            voice.set_speaking(VoiceSpeakingFlags::MICROPHONE, 0)?;
+            voice.speaking(true)?;
             clock.reset_immediately();
             speaking = true;
         }
         clock.tick().await;
-        let dave = voice.dave_status();
-        if !dave.ready || dave.protocol_version == 0 || !dave.can_send_audio() {
-            return Err("DAVE session unavailable".into());
-        }
-        voice.send_opus_frame(&frame, PERIOD).await?;
+        voice.send(&frame).await?;
         elapsed += PERIOD;
         position.send_replace(elapsed);
     }
@@ -305,14 +496,20 @@ mod tests {
         for recover in [true, false] {
             let mut calls = Vec::new();
             let start = time::Instant::now();
-            let result = play_with_retry(&source, &position, Duration::from_secs(4), || {
-                calls.push(start.elapsed().as_secs());
-                std::future::ready(if recover && calls.len() == 2 {
-                    Ok(())
-                } else {
-                    Err(media::youtube_problem(b"Could not load").into())
-                })
-            })
+            let result = play_with_retry(
+                &source,
+                &position,
+                Duration::from_secs(4),
+                std::future::pending,
+                || {
+                    calls.push(start.elapsed().as_secs());
+                    std::future::ready(if recover && calls.len() == 2 {
+                        Ok(())
+                    } else {
+                        Err(media::youtube_problem(b"Could not load").into())
+                    })
+                },
+            )
             .await;
             assert_eq!(calls, [4, 6]);
             assert_eq!(result.is_ok(), recover);
@@ -341,11 +538,17 @@ mod tests {
         ] {
             let position = watch::Sender::default();
             let mut calls = 0;
-            let result = play_with_retry(source, &position, Duration::ZERO, || {
-                calls += 1;
-                position.send_replace(elapsed);
-                std::future::ready(Err(media::youtube_problem(error.as_bytes()).into()))
-            })
+            let result = play_with_retry(
+                source,
+                &position,
+                Duration::ZERO,
+                std::future::pending,
+                || {
+                    calls += 1;
+                    position.send_replace(elapsed);
+                    std::future::ready(Err(media::youtube_problem(error.as_bytes()).into()))
+                },
+            )
             .await;
             assert!(result.is_err());
             assert_eq!(calls, attempts, "{error} at {elapsed:?}");
@@ -358,10 +561,16 @@ mod tests {
         let position = watch::Sender::default();
         for (delay, expected) in [(0, 1), (30, 0)] {
             let mut calls = 0;
-            let playback = play_with_retry(&source, &position, Duration::from_secs(delay), || {
-                calls += 1;
-                std::future::ready(Err(media::youtube_problem(b"load failed").into()))
-            });
+            let playback = play_with_retry(
+                &source,
+                &position,
+                Duration::from_secs(delay),
+                std::future::pending,
+                || {
+                    calls += 1;
+                    std::future::ready(Err(media::youtube_problem(b"load failed").into()))
+                },
+            );
             assert!(
                 time::timeout(Duration::from_secs(1), playback)
                     .await
@@ -380,7 +589,7 @@ mod tests {
         let track = library
             .video("https://www.youtube.com/watch?v=jNQXAC9IVRw")
             .await?;
-        let mut stream = Stream::open(&track, Some(library.provider))?;
+        let mut stream = Stream::open(&track, &Input::Station(Some(library.provider))).await?;
         let mut frames = 0;
         let mut decoder = opus2::Decoder::new(48_000, Channels::Stereo)?;
         let mut peak = 0;
@@ -421,7 +630,7 @@ mod tests {
         assert!(!cache.exists());
         assert_eq!(songs.len(), 1);
         assert!(spots.is_empty());
-        let mut stream = Stream::open(&songs[0], None)?;
+        let mut stream = Stream::open(&songs[0], &Input::Station(None)).await?;
         let mut decoder = opus2::Decoder::new(48_000, Channels::Stereo)?;
         let mut count = 0;
         let mut peak = 0;

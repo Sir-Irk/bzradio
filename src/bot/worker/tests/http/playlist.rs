@@ -30,7 +30,7 @@ fn cache(p: &Player) -> std::path::PathBuf {
 
 // Send the two first requests together. Subsequent responses deliberately
 // close TCP so a page can arrive on either connection without ordering ties.
-async fn serve(f: &Fixture, songs: usize, spots: Option<usize>, offset: usize) {
+pub(super) async fn serve(f: &Fixture, songs: usize, spots: Option<usize>, offset: usize) {
     let pages = |n: usize| n.div_ceil(50).max(1);
     let item_pages = pages(songs) + spots.map_or(0, pages);
     let checks = usize::from(songs == 0) + usize::from(spots == Some(0));

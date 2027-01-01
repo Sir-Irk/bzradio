@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path.cwd()
 HERE = Path(__file__).resolve().parent
 BASE = "3f29af3b114013a851928ca25d60f353ab00a575"
+STAGE4 = "ad2a1ac4e8c497e198687988d90d1cec657c7297"
 STAGE1 = "5256319f197b1e211ffe5f3215c97874161adc2c"
 
 
@@ -39,8 +40,9 @@ def build(version, dest):
             "radio.example.json",
             "assets/branding/record.png",
         ]
-        if version in ("before", "stage1"):
-            ref = BASE if version == "before" else STAGE1
+        refs = {"before": BASE, "stage1": STAGE1, "stage4": STAGE4}
+        if version in refs:
+            ref = refs[version]
             archive = subprocess.check_output(["git", "archive", ref, "src", *files])
             subprocess.run(["tar", "-x", "-C", src], input=archive, check=True)
         else:
@@ -53,22 +55,25 @@ def build(version, dest):
         code = stream.read_text()
         # Compile the same playback loop against a fake voice handle. Keep real
         # pause, frame pacing, process teardown and trailing silence.
-        silence = code[
-            code.index("pub async fn silence") : code.index("pub async fn play(")
-        ]
-        play = code[code.index("async fn play_once(") :].split("#[cfg(test)]")[0]
-        play = play.replace(
-            "let mut speaking = false;",
-            "voice.opened.set(Some(Instant::now())); let mut speaking = false;",
-        )
-        if version != "before":
-            play = play.replace("    provider: Option<Provider>,\n", "").replace(
-                "Stream::open(track, provider)",
-                "Stream::open(track, Some(Provider::default()))",
+        if version in refs:
+            silence = code[
+                code.index("pub async fn silence") : code.index("pub async fn play(")
+            ]
+            play = code[code.index("async fn play_once(") :].split("#[cfg(test)]")[0]
+            play = play.replace(
+                "let mut speaking = false;",
+                "voice.opened.set(Some(Instant::now())); let mut speaking = false;",
             )
-        sink = (HERE / "sink.rs").read_text() + (silence + play).replace(
-            "VoiceRuntimeHandle", "Sink"
-        )
+            if version != "before":
+                play = play.replace("    provider: Option<Provider>,\n", "").replace(
+                    "Stream::open(track, provider)",
+                    "Stream::open(track, Some(Provider::default()))",
+                )
+            sink = (HERE / "sink.rs").read_text() + (silence + play).replace(
+                "VoiceRuntimeHandle", "Sink"
+            )
+        else:
+            sink = (HERE / "sink.rs").read_text() + (HERE / "play.rs").read_text()
         stream.write_text(code + "\n#[cfg(test)] pub mod fixture {\n" + sink + "\n}\n")
         replace(
             stream,
@@ -85,6 +90,11 @@ def build(version, dest):
         if version != "before":
             measure = measure.replace(
                 '"PLfixture123".into()', '"PLfixture123".to_owned().try_into()?'
+            )
+        if version not in refs:
+            measure = measure.replace(
+                "fixture::exercise_controls(&station.radio.songs[0]).await?;",
+                "fixture::configure(10)?; fixture::exercise_controls(&station.radio.songs[0]).await?; fixture::configure(2)?;",
             )
         worker.write_text(worker.read_text().rstrip()[:-1] + measure + "}")
         out = subprocess.check_output(
@@ -141,7 +151,7 @@ def serve(directory, calls, delay):
 
         def do_GET(self):
             _, op, key = self.path.split("/")
-            if op == "cancel":
+            if op == "cancel" or (op == "audio" and (directory / "cancel").exists()):
                 calls["setup", "cancel"] += 1
                 (directory / "cancel-ready").touch()
                 self.connection.settimeout(3)
@@ -168,6 +178,8 @@ def serve(directory, calls, delay):
             calls[phase, "bytes"] += len(body)
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
+            if op == "audio":
+                self.send_header("X-Recording-ID", key)
             self.end_headers()
             self.wfile.write(body)
 
@@ -253,6 +265,8 @@ exec "$FFMPEG" "$@"
             REAL=str(real if real.exists() else shutil.which("yt-dlp")),
             FFMPEG=shutil.which("ffmpeg"),
             BASE=base,
+            PORT=str(server.server_port),
+            AUDIO=binary.name,
             SAMPLES=str(n),
             BENCH_PHASES=" ".join(args.phases),
             HOME=tmp,
@@ -332,18 +346,18 @@ def report(version, stats, n):
         )
         audio = n + args.blocks if phase == "rotation" else n
         assert stats["starts"][phase + " decoder"] == audio
-        assert (
-            stats["starts"][phase + " audio"]
-            == stats["http"][phase, "audio"]
-            == (0 if phase == "local" else audio)
-        )
+        calls = 0 if phase == "local" else audio
+        assert stats["http"][phase, "audio"] == calls
+        assert stats["starts"][phase + " audio"] == (0 if version == "rust" else calls)
+        if calls:
+            assert stats["http"][phase, "bytes"] >= calls * len(tone())
     assert stats["starts"]["cli metadata"] == (n if "cli" in args.phases else 0)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "versions", choices=["before", "after", "both", "stage1-vs-after"]
+        "versions", choices=["before", "after", "both", "stage1-vs-after", "stage4-vs-rust"]
     )
     parser.add_argument("--samples", type=int, default=100, help="samples per block")
     parser.add_argument("--blocks", type=int, default=1)
@@ -365,8 +379,11 @@ if __name__ == "__main__":
     )
     parser.set_defaults(phases=["cold", "warm", "rotation", "local", "cli"])
     args = parser.parse_args()
+    if args.versions == "stage4-vs-rust" and "cli" in args.phases:
+        args.phases = ["cold", "warm", "rotation"]
     versions = {
         "both": ["before", "after"],
+        "stage4-vs-rust": ["stage4", "rust"],
         "stage1-vs-after": ["stage1", "after"],
     }.get(args.versions, [args.versions])
     with tempfile.TemporaryDirectory() as tmp:

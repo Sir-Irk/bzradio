@@ -232,6 +232,7 @@ async fn a_late_lookup_cannot_undo_a_cancelled_start() -> Result<()> {
     // Voice loss runs the same cancel_starts + leave path as an authorized
     // .leave. Release the pending CLI only after the worker takes the player.
     p.active = Some(Playback {
+        stop: Default::default(),
         task: tokio::spawn(async {
             wait_for_lookup().await;
             Err("voice lost".into())
