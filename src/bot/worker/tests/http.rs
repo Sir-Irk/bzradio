@@ -292,6 +292,10 @@ async fn catalog_http_benchmark() -> Result<()> {
         "stalled HTTP requests {}. All fixtures completed without failure or timeout.",
         fixture.calls()
     );
+    println!(
+        "payload bytes {}",
+        crate::youtube::tests::loopback::payload()
+    );
     Ok(())
 }
 
@@ -474,6 +478,10 @@ async fn catalog_adapter_benchmark() -> Result<()> {
     println!(
         "HTTP {} including 1000 primers. Zero failures or timeouts.",
         fixture.calls()
+    );
+    println!(
+        "payload bytes {}",
+        crate::youtube::tests::loopback::payload()
     );
     Ok(())
 }

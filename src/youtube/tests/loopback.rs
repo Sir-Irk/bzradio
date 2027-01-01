@@ -5,6 +5,16 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+// Each benchmark owns one current-thread runtime. Count payload bytes
+// successfully handed to the socket, excluding HTTP framing.
+thread_local! {
+    static PAYLOAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn payload() -> usize {
+    PAYLOAD.get()
+}
+
 pub(crate) struct Fixture {
     listener: TcpListener,
     pub url: Url,
@@ -64,6 +74,7 @@ impl Fixture {
             GOOD.len()
         );
         socket.write_all(header.as_bytes()).await.unwrap();
+        PAYLOAD.set(payload() + 1);
         socket
     }
 
@@ -104,6 +115,7 @@ pub(crate) async fn body(socket: &mut TcpStream, json: &str, close: bool) {
         json.len()
     );
     socket.write_all(reply.as_bytes()).await.unwrap();
+    PAYLOAD.set(payload() + json.len());
 }
 
 #[tokio::test]

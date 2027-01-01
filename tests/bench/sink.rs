@@ -19,6 +19,7 @@ pub struct Sink {
     first: Cell<Option<Instant>>,
     last: Cell<Option<Instant>>,
     frames: Cell<usize>,
+    silent: Cell<usize>,
     pub ready: bool,
     pub protocol_version: u8,
 }
@@ -52,6 +53,8 @@ impl Sink {
             }
             self.frames.set(self.frames.get() + 1);
             self.last.set(Some(Instant::now()));
+        } else {
+            self.silent.set(self.silent.get() + 1);
         }
         Ok(())
     }
@@ -68,6 +71,7 @@ pub async fn measure(track: &Track) -> Result<[Instant; 4]> {
     let position = watch::Sender::default();
     play_once(&sink, track, paused, &position).await?;
     assert_eq!(sink.frames.get(), 2);
+    assert_eq!(sink.silent.get(), 5);
     assert_eq!(*position.borrow(), 2 * PERIOD);
     Ok([
         sink.opened.get().unwrap(),

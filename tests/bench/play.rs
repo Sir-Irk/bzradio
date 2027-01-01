@@ -38,15 +38,20 @@ pub fn configure(frames: u64) -> Result<()> {
     if std::env::var("AUDIO")? == "rust" {
         let port = std::env::var("PORT")?.parse()?;
         let n = std::env::var("SAMPLES")?.parse::<usize>()?;
-        let ids = (0..1000)
-            .map(|i| format!("{i:011}"))
-            .chain((0..n).map(|i| format!("c{i:010}")));
-        let feed = feed::Feed::new(
-            port,
-            ids.map(|id| (id.parse().unwrap(), 44 + frames * 3840)),
-        )?;
-        FEED.replace(Some(feed));
+        generated(port, n, frames)?;
     }
+    Ok(())
+}
+
+pub fn generated(port: u16, n: usize, frames: u64) -> Result<()> {
+    let ids = (0..1000)
+        .map(|i| format!("{i:011}"))
+        .chain((0..n).map(|i| format!("c{i:010}")));
+    let feed = feed::Feed::new(
+        port,
+        ids.map(|id| (id.parse().unwrap(), 44 + frames * 3840)),
+    )?;
+    FEED.replace(Some(feed));
     Ok(())
 }
 

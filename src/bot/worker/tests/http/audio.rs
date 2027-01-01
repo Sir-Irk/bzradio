@@ -1,4 +1,7 @@
 //! Real command, selection, retry, worker and decoder. No gateway or live audio.
+#[cfg(target_os = "linux")]
+mod soak;
+
 use super::*;
 use crate::{
     bot::list::SearchKind,
@@ -384,7 +387,7 @@ async fn shutdown_reaps_decoder_and_all_three_stalled_sockets() -> Result<()> {
 
 // Fill the transport with a much longer recording than a pipe or a TCP
 // window. Observe server backpressure independently of reqwest chunk reads.
-async fn slow_consumer() -> Result<(usize, usize, usize, Duration)> {
+async fn slow_consumer() -> Result<(usize, usize, usize, Duration, usize)> {
     const FRAMES: usize = 10_000;
     let mut s = station(&[(A, FRAMES)]).await?;
     let p = &mut s.player;
@@ -443,13 +446,19 @@ async fn slow_consumer() -> Result<(usize, usize, usize, Duration)> {
     assert!(outcome.is_err(), "server completed the full recording");
     let release = start.elapsed();
     assert!(release < LIMIT);
-    Ok((read, written, server, release))
+    Ok((
+        read,
+        written,
+        server,
+        release,
+        produced.load(Relaxed) + 3884,
+    ))
 }
 
 #[tokio::test]
 async fn paused_consumer_stops_both_body_reads_and_server_writes() -> Result<()> {
     let values = slow_consumer().await?;
-    println!("paused (read, written, server, release) {values:?}");
+    println!("paused (read, written, server, release, total server) {values:?}");
     Ok(())
 }
 
@@ -465,15 +474,19 @@ async fn audio_controls_benchmark() -> Result<()> {
     for (name, values) in ["pause", "resume", "shutdown"].into_iter().zip(samples) {
         report(name, values);
     }
+    // Four audio bytes per stalled body, plus one per stalled catalog response.
+    let mut bytes = 4 * N + crate::youtube::tests::loopback::payload();
     let mut release = Vec::new();
     let mut counts = [Vec::new(), Vec::new(), Vec::new()];
     for _ in 0..N {
-        let (read, written, server, t) = slow_consumer().await?;
+        let (read, written, server, t, sent) = slow_consumer().await?;
+        bytes += sent;
         release.push(t);
         for (values, n) in counts.iter_mut().zip([read, written, server]) {
             values.push(n);
         }
     }
+    println!("payload bytes {bytes} (completed writes)");
     report("leave after resume", release);
     for (name, mut values) in ["body", "stdin", "server"].into_iter().zip(counts) {
         values.sort_unstable();

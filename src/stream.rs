@@ -642,6 +642,21 @@ mod tests {
         }
         assert_eq!(count, 6);
         assert!(peak > 100);
+        stream.close().await?;
+
+        // Exercise the complete local send loop without a configured provider.
+        let (_pause, _stop, controls) = loopback::controls();
+        let probe = probe::Probe::default();
+        play(
+            &probe,
+            songs[0].clone(),
+            Input::Station(None),
+            controls,
+            Duration::ZERO,
+        )
+        .await?;
+        assert_eq!(*probe.frames.borrow(), 6);
+        assert_eq!(probe.silence.load(std::sync::atomic::Ordering::Relaxed), 5);
         Ok(())
     }
 }

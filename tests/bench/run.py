@@ -74,12 +74,23 @@ def build(version, dest):
             )
         else:
             sink = (HERE / "sink.rs").read_text() + (HERE / "play.rs").read_text()
+        if version == "paired":
+            sink += (HERE / "identity.rs").read_text()
+            http = src / "src/bot/worker/tests/http.rs"
+            http.write_text(http.read_text() + "\nmod paired;\n")
+            shutil.copy(HERE / "paired.rs", http.with_suffix("") / "paired.rs")
         stream.write_text(code + "\n#[cfg(test)] pub mod fixture {\n" + sink + "\n}\n")
         replace(
             stream,
             "let mut stereo = ",
             "#[cfg(test)] fixture::decoded(); let mut stereo = ",
         )
+        if version == "paired":
+            replace(
+                stream,
+                "fixture::decoded();",
+                "fixture::decoded(); fixture::check(&bytes);",
+            )
         replace(
             src / "src/commands.rs",
             "self.radio.looping = !self.radio.looping;",
@@ -202,22 +213,24 @@ if [ "$op" = audio ] && [ -e cancel ]; then op=cancel; fi
 read -r phase < phase || :
 echo "$phase $op" >> starts
 if [ "$key" = real0000000 ]; then
-    exec "$REAL" --ignore-config --js-runtimes node --quiet --no-warnings --socket-timeout 10 --retries 2 --extractor-retries 1 --flat-playlist --skip-download --dump-json --load-info-json synthetic.json
+    exec "$REAL" --ignore-config --no-plugin-dirs --no-cache-dir --proxy '' --no-js-runtimes --quiet --no-warnings --socket-timeout 10 --retries 2 --extractor-retries 1 --flat-playlist --skip-download --dump-json --load-info-json synthetic.json
 fi
 exec curl -q --noproxy '*' --fail --silent --max-time 10 "$BASE/$op/$key"
 """
 
 
-def process_tree(pid):
+def process_tree(pid, observe=None):
     # Sample resident pages and FDs of all descendants, including ffmpeg.
     rss = fds = 0
     path = Path("/proc") / str(pid)
     try:
+        if observe:
+            observe(path)
         rss += int((path / "statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
         fds += len(os.listdir(path / "fd"))
         for task in (path / "task").iterdir():
             for child in (task / "children").read_text().split():
-                r, f = process_tree(child)
+                r, f = process_tree(child, observe)
                 rss += r
                 fds += f
     # A child can exit or exec between reading its PID and listing FDs.
@@ -260,21 +273,21 @@ exec "$FFMPEG" "$@"
             (directory / name).write_text(script)
             (directory / name).chmod(0o700)
         real = ROOT / ".yt-dlp/venv/bin/yt-dlp"
-        env = dict(
-            os.environ,
-            REAL=str(real if real.exists() else shutil.which("yt-dlp")),
-            FFMPEG=shutil.which("ffmpeg"),
-            BASE=base,
-            PORT=str(server.server_port),
-            AUDIO=binary.name,
-            SAMPLES=str(n),
-            BENCH_PHASES=" ".join(args.phases),
-            HOME=tmp,
-            XDG_CACHE_HOME=tmp,
-            PYTHONDONTWRITEBYTECODE="1",
-            PATH=tmp + os.pathsep + os.environ["PATH"],
-        )
-        env.pop("PYTHONPATH", None)
+        env = {
+            "PYTHONNOUSERSITE": "1",
+            "XDG_CONFIG_HOME": tmp,
+            "REAL": str(real if real.exists() else shutil.which("yt-dlp")),
+            "FFMPEG": shutil.which("ffmpeg"),
+            "BASE": base,
+            "PORT": str(server.server_port),
+            "AUDIO": binary.name,
+            "SAMPLES": str(n),
+            "BENCH_PHASES": " ".join(args.phases),
+            "HOME": tmp,
+            "XDG_CACHE_HOME": tmp,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PATH": tmp + os.pathsep + os.environ["PATH"],
+        }
         start = cpu()
         with (directory / "results").open("w") as out:
             proc = subprocess.Popen(
@@ -357,10 +370,12 @@ def report(version, stats, n):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "versions", choices=["before", "after", "both", "stage1-vs-after", "stage4-vs-rust"]
+        "versions",
+        choices=["before", "after", "both", "stage1-vs-after", "stage4-vs-rust"],
     )
     parser.add_argument("--samples", type=int, default=100, help="samples per block")
     parser.add_argument("--blocks", type=int, default=1)
+    parser.add_argument("--json", type=Path, help="save timings in ms and counters")
     parser.add_argument("--delay-ms", type=float, default=0)
     fixtures = parser.add_mutually_exclusive_group()
     fixtures.add_argument(
@@ -390,6 +405,7 @@ if __name__ == "__main__":
         stats = {}
         for v in versions:
             stats[v] = {
+                "load1": [],
                 "rss": 0,
                 "fds": 0,
                 "cpu": 0,
@@ -402,7 +418,9 @@ if __name__ == "__main__":
         for block in range(args.blocks):
             for v in versions:
                 print(v, "block", block + 1, flush=True)
+                stats[v]["load1"].append(os.getloadavg()[0])
                 run(Path(tmp) / v, args.samples, args.delay_ms, stats[v])
+                stats[v]["load1"].append(os.getloadavg()[0])
                 print(
                     "completed",
                     v,
@@ -411,5 +429,12 @@ if __name__ == "__main__":
                     dict(stats[v]["errors"]),
                     flush=True,
                 )
+        if args.json:
+            data = {}
+            for v, row in stats.items():
+                data[v] = dict(row)
+                for field in ("http", "samples"):
+                    data[v][field] = {" ".join(k): val for k, val in row[field].items()}
+            args.json.write_text(json.dumps(data) + "\n")
         for v in versions:
             report(v, stats[v], args.samples * args.blocks)

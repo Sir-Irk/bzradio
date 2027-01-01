@@ -102,7 +102,7 @@ pub(crate) fn reaped(feed: &Feed) {
     }
 }
 
-fn controls() -> (watch::Sender<bool>, watch::Sender<bool>, Controls) {
+pub(super) fn controls() -> (watch::Sender<bool>, watch::Sender<bool>, Controls) {
     let (pause, paused) = watch::channel(false);
     let (stop, stopping) = watch::channel(false);
     let controls = Controls {

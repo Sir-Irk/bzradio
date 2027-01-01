@@ -339,6 +339,10 @@ async fn playlist_refresh_benchmark() -> Result<()> {
         N * 21,
         N * 2
     );
+    println!(
+        "payload bytes {}",
+        crate::youtube::tests::loopback::payload()
+    );
     Ok(())
 }
 
@@ -659,5 +663,29 @@ async fn failed_sibling_and_failed_disk_commit_leave_the_previous_bytes_intact()
         "Song 00000000000"
     );
     api.assert_counts(0, 2, 0, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_snapshot_uses_the_real_api_writer_and_reader() -> Result<()> {
+    // Emit only these generated records for the separate release rehearsal.
+    let dir = tempfile::tempdir()?;
+    let f = Fixture::new().await;
+    let api = DataApi::offline(&f, dir.path(), 0)?;
+    let (mut p, _tx) = player()?;
+    configure(&mut p, &api);
+    let path = cache(&p);
+    paired(
+        p.command(request("update", "force")),
+        serve(&f, 1, Some(1), 0),
+    )
+    .await?;
+    let saved = fs::read_to_string(&path)?;
+    let (songs, spots) = p.station.load(CachePolicy::PreferCache).await?;
+    assert_eq!(songs[0].title, "Song 00000000000");
+    assert_eq!(spots[0].title, "Song 00000000001");
+    assert_eq!(f.calls(), 3);
+    assert_eq!(saved, fs::read_to_string(path)?);
+    println!("GENERATED {saved}");
     Ok(())
 }
