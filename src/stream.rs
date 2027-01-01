@@ -2,7 +2,7 @@
 //! FFmpeg and yt-dlp. Dropping the stream stops both child processes.
 use crate::{
     Result,
-    media::{self, SourceError},
+    media::{self, Provider, SourceError, VideoId},
     radio::{Source, Track},
 };
 use discordrs::{VoiceRuntimeHandle, VoiceSpeakingFlags};
@@ -39,8 +39,61 @@ fn diagnostics(child: &mut Child) -> Result<JoinHandle<Vec<u8>>> {
     }))
 }
 
+// The owner of the byte pipe also owns its kill-on-drop producer. Dropping
+// playback while opening, reading or paused cancels the producer and decoder.
+struct AudioSource {
+    child: Child,
+    errors: JoinHandle<Vec<u8>>,
+}
+
+impl AudioSource {
+    fn open(provider: Provider, id: &VideoId) -> Result<(Self, Stdio)> {
+        let mut child = match provider {
+            Provider::YtDlp => media::youtube()
+                .args([
+                    "--no-playlist",
+                    "-f",
+                    "bestaudio/best",
+                    "-o",
+                    "-",
+                    "--",
+                    &id.url(),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        };
+        let pipe = child
+            .stdout
+            .take()
+            .ok_or("missing media stream")?
+            .try_into()?;
+        let errors = diagnostics(&mut child)?;
+        Ok((Self { child, errors }, pipe))
+    }
+
+    async fn finish(mut self, decoded: bool) -> Result<()> {
+        match time::timeout(Duration::from_secs(2), self.child.wait()).await {
+            Ok(status) => {
+                if status?.success() {
+                    return Ok(());
+                }
+                let detail = self.errors.await?;
+                if decoded || !String::from_utf8_lossy(&detail).contains("Broken pipe") {
+                    return Err(media::youtube_problem(&detail).into());
+                }
+            }
+            Err(_) if decoded => {
+                return Err(SourceError::Retryable("The YouTube stream did not finish.").into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 struct Stream {
-    input: Option<(Child, JoinHandle<Vec<u8>>)>,
+    input: Option<AudioSource>,
     decoder_errors: JoinHandle<Vec<u8>>,
     decoder: Child,
     pcm: ChildStdout,
@@ -48,7 +101,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn open(track: &Track) -> Result<Self> {
+    fn open(track: &Track, provider: Option<Provider>) -> Result<Self> {
         let mut cmd = Command::new("ffmpeg");
         cmd.kill_on_drop(true)
             .stdout(Stdio::piped())
@@ -68,30 +121,12 @@ impl Stream {
                     .arg(path);
                 None
             }
-            Source::Youtube(_) => {
-                let url = track.link().ok_or("missing video link")?;
-                let mut child = media::youtube()
-                    .args([
-                        "--no-playlist",
-                        "-f",
-                        "bestaudio/best",
-                        "-o",
-                        "-",
-                        "--",
-                        &url,
-                    ])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
-                let pipe: Stdio = child
-                    .stdout
-                    .take()
-                    .ok_or("missing media stream")?
-                    .try_into()?;
+            Source::Youtube(id) => {
+                let provider = provider.ok_or("YouTube is disabled for this station.")?;
+                let (source, pipe) = AudioSource::open(provider, id)?;
                 cmd.stdin(pipe)
                     .args(["-protocol_whitelist", "pipe", "-i", "pipe:0"]);
-                let errors = diagnostics(&mut child)?;
-                Some((child, errors))
+                Some(source)
             }
         };
         let mut decoder = cmd
@@ -125,22 +160,8 @@ impl Stream {
         if used == 0 {
             let decoded = self.decoder.wait().await?;
             // An empty pipe also makes FFmpeg fail. Report the producer's error first.
-            if let Some((mut input, errors)) = self.input.take() {
-                let status = time::timeout(Duration::from_secs(2), input.wait()).await;
-                let status = match status {
-                    Ok(exit) => Some(exit?),
-                    Err(_) => None,
-                };
-                if status.is_some_and(|s| !s.success()) {
-                    let detail = errors.await?;
-                    if decoded.success()
-                        || !String::from_utf8_lossy(&detail).contains("Broken pipe")
-                    {
-                        return Err(media::youtube_problem(&detail).into());
-                    }
-                } else if status.is_none() && decoded.success() {
-                    return Err(SourceError::Retryable("The YouTube stream did not finish.").into());
-                }
+            if let Some(input) = self.input.take() {
+                input.finish(decoded.success()).await?;
             }
             if !decoded.success() {
                 let detail = (&mut self.decoder_errors).await?;
@@ -173,12 +194,13 @@ pub async fn silence(voice: &VoiceRuntimeHandle) -> Result<()> {
 pub async fn play(
     voice: Arc<VoiceRuntimeHandle>,
     track: Track,
+    provider: Option<Provider>,
     paused: watch::Receiver<bool>,
     position: watch::Sender<Duration>,
     delay: Duration,
 ) -> Result<()> {
     play_with_retry(&track.source, &position, delay, || {
-        play_once(&voice, &track, paused.clone(), &position)
+        play_once(&voice, &track, provider, paused.clone(), &position)
     })
     .await
 }
@@ -213,10 +235,11 @@ async fn play_with_retry<F: Future<Output = Result<()>>>(
 async fn play_once(
     voice: &VoiceRuntimeHandle,
     track: &Track,
+    provider: Option<Provider>,
     mut paused: watch::Receiver<bool>,
     position: &watch::Sender<Duration>,
 ) -> Result<()> {
-    let mut stream = Stream::open(track)?;
+    let mut stream = Stream::open(track, provider)?;
     let mut speaking = false;
     let mut elapsed = Duration::ZERO;
     let mut clock = time::interval(PERIOD);
@@ -277,7 +300,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn youtube_startup_retries_once_then_propagates_the_final_result() {
-        let source = Source::Youtube("abcdefghijk".into());
+        let source = Source::Youtube("abcdefghijk".parse().unwrap());
         let position = watch::Sender::default();
         for recover in [true, false] {
             let mut calls = Vec::new();
@@ -298,7 +321,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn skips_unavailable_sources_and_never_restarts_a_song_midway() {
-        let youtube = Source::Youtube("abcdefghijk".into());
+        let youtube = Source::Youtube("abcdefghijk".parse().unwrap());
         let file = Source::File("clip.wav".into());
         for (source, error, elapsed, attempts) in [
             (&youtube, "HTTP Error 403", Duration::ZERO, 2),
@@ -331,7 +354,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cancelling_a_wait_never_opens_another_stream() {
-        let source = Source::Youtube("abcdefghijk".into());
+        let source = Source::Youtube("abcdefghijk".parse().unwrap());
         let position = watch::Sender::default();
         for (delay, expected) in [(0, 1), (30, 0)] {
             let mut calls = 0;
@@ -352,16 +375,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "live network check with a public spoken video, no Discord login"]
     async fn public_speech_stream() -> Result<()> {
-        let library = media::Library {
-            directory: "library".into(),
-            youtube: true,
-            playlist: None,
-            commercials: None,
-        };
+        let library: media::Library =
+            serde_json::from_str(r#"{"directory":"library","youtube":true}"#)?;
         let track = library
             .video("https://www.youtube.com/watch?v=jNQXAC9IVRw")
             .await?;
-        let mut stream = Stream::open(&track)?;
+        let mut stream = Stream::open(&track, Some(library.provider))?;
         let mut frames = 0;
         let mut decoder = opus2::Decoder::new(48_000, Channels::Stereo)?;
         let mut peak = 0;
@@ -393,12 +412,8 @@ mod tests {
             wav.write_sample(if i % 48 < 24 { 2000i16 } else { -2000i16 })?;
         }
         wav.finalize()?;
-        let library = media::Library {
-            directory: dir.path().to_owned(),
-            youtube: false,
-            playlist: None,
-            commercials: None,
-        };
+        let library: media::Library =
+            serde_json::from_value(serde_json::json!({"directory": dir.path()}))?;
         let cache = dir.path().join("cache.json");
         let (songs, spots) = library
             .load(&cache, media::CachePolicy::PreferCache)
@@ -406,7 +421,7 @@ mod tests {
         assert!(!cache.exists());
         assert_eq!(songs.len(), 1);
         assert!(spots.is_empty());
-        let mut stream = Stream::open(&songs[0])?;
+        let mut stream = Stream::open(&songs[0], None)?;
         let mut decoder = opus2::Decoder::new(48_000, Channels::Stereo)?;
         let mut count = 0;
         let mut peak = 0;

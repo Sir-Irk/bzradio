@@ -12,7 +12,7 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Source {
     File(PathBuf),
-    Youtube(String),
+    Youtube(crate::media::VideoId),
 }
 
 #[derive(Debug, Clone)]
@@ -26,7 +26,7 @@ pub struct Track {
 impl Track {
     pub fn link(&self) -> Option<String> {
         match &self.source {
-            Source::Youtube(id) => Some(format!("https://www.youtube.com/watch?v={id}")),
+            Source::Youtube(id) => Some(id.url()),
             Source::File(_) => None,
         }
     }

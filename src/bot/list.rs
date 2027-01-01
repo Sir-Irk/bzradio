@@ -541,7 +541,7 @@ mod tests {
 
     fn video(index: usize) -> Track {
         Track {
-            source: Source::Youtube(format!("{index:011}")),
+            source: Source::Youtube(format!("{index:011}").parse().unwrap()),
             ..track(index)
         }
     }

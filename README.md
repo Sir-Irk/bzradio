@@ -177,6 +177,53 @@ at the last position. Unknown durations display `--:--`. Requests, shuffle
 order, loop mode and command changes live in memory. The library and config
 survive a restart.
 
+## Measuring search demand
+
+Each remote queue search attempt, including an empty or failed search,
+increments one count in `.search-demand/YYYY-MM-DD` using Pacific time.
+Install system `tzdata` for the America/Los_Angeles rules. There are no
+queries, user IDs or credentials in these files. The counts survive restarts.
+A storage or timezone error logs a warning and leaves search available.
+
+After a typical week, substitute the seven completed Pacific dates below.
+The first line is the busiest day. A missing file means zero only if the
+bot ran and the counter was healthy throughout that day.
+
+```bash
+for day in 2027-01-{04..10}; do
+    file=".search-demand/$day"
+    count=0
+    if test -f "$file"; then read -r count < "$file"; fi
+    printf '%s %s\n' "$count" "$day"
+done | sort -nr
+```
+
+Compare the peak with the proposed official API budget of 100 searches
+per project per day, assuming one page per attempt and no retries. The
+current yt-dlp path consumes zero official API calls and has no such cap.
+
+## YouTube provider and URL lookups
+
+`library.provider` defaults to `"yt-dlp"` when omitted. This is the only
+supported provider for metadata and audio. Unknown values fail configuration
+loading. For a local-only station, set `library.youtube` to `false` and leave
+both playlist fields null or absent. Local files need FFmpeg and ffprobe.
+No YouTube key, client or extractor is required.
+
+With YouTube enabled, `.play`, `.q` and `.add` share recent metadata for
+the exact, case-sensitive video ID. Watch, mobile, Shorts and share links
+can all identify the same recording. Each station retains up to 4,096
+recent metadata rows in memory from successful video, search and playlist
+fetches. They expire one hour after the fetch began. Reusing a row never
+extends its lifetime. A successful refresh replaces the lookup data with
+the freshly fetched music and commercials, even when plain `.update`
+leaves an older title in rotation. A failed refresh leaves the previous
+data and its original expiry intact. `.clearp` clears this lookup data.
+
+Disk snapshots have no fetch time and cannot seed fresh URL lookups.
+Playback always opens the audio separately. A video can become unavailable
+even when its title is cached. See the [offline measurements](YOUTUBE_RESULTS.md).
+
 ## Playlist cache
 
 The first library load saves the configured YouTube music and commercial
@@ -184,7 +231,7 @@ listings together in `.playlist-cache/`, one file per server. Later loads,
 including after a restart or `.clearp`, reuse the saved metadata until you
 update it. Changing either playlist ID or losing the cache triggers a fresh
 fetch. Local files are scanned separately. Audio, stream URLs, queued requests
-and session additions from `.add` or `.playlist` are never cached.
+and session additions from `.add` or `.playlist` are never saved to disk.
 
 The first load after upgrading from a v1 cache fetches both configured lists
 again. Older files lack the information needed to exclude private videos.
@@ -202,9 +249,8 @@ the cache before the first request. Use `cargo run --locked -- check --force`
 to rebuild it from the terminal. The terminal command does not change an
 already running player's in-memory rotation.
 
-Set `library.youtube` to false for local-only playback. Optional `playlist`
-and `commercials` fields accept YouTube playlist IDs or HTTPS links for
-authorized material. The original IDs are in [`guild.ts`](https://github.com/Sir-Irk/bzradio/blob/832a6d427c80d7f9db5526444db4f2b473e01479/guild.ts). Neither
+Optional `playlist` and `commercials` fields accept YouTube playlist IDs
+or HTTPS links for authorized material. The original IDs are in [`guild.ts`](https://github.com/Sir-Irk/bzradio/blob/832a6d427c80d7f9db5526444db4f2b473e01479/guild.ts). Neither
 playlist is loaded by default. YouTube availability depends on the video,
 the host network and the extractor. The bot streams through FFmpeg without
 saving downloads or loading a whole song into memory.

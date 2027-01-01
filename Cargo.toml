@@ -9,6 +9,7 @@ publish = false
 discordrs = { version = "3.2.1", default-features = false, features = ["gateway", "voice"] }
 hound = "3.5.1"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-zoneinfo"] }
 opus2 = "0.4.0"
 rand = "0.9"
 rapidfuzz = "0.5"

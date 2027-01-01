@@ -1,5 +1,5 @@
 //! One snapshot per server. Publish it only after both lists have loaded.
-use super::{Library, Result, Video, youtube_url};
+use super::{Catalog, Library, PlaylistId, Result, Video};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
@@ -47,9 +47,9 @@ impl Snapshot {
 }
 
 impl Library {
-    async fn fetch_list(&self, url: Option<&str>) -> Result<Vec<Video>> {
-        match url {
-            Some(url) => self.fetch(url, true).await,
+    async fn fetch_list(&self, id: Option<&PlaylistId>) -> Result<Vec<Video>> {
+        match id {
+            Some(id) => self.catalog()?.playlist(id).await,
             None => Ok(Vec::new()),
         }
     }
@@ -58,32 +58,22 @@ impl Library {
         &self,
         path: &Path,
         policy: CachePolicy,
-    ) -> Result<Snapshot> {
-        if !self.youtube {
-            return Err("YouTube is disabled for this station.".into());
-        }
+    ) -> Result<(Snapshot, bool)> {
+        self.catalog()?;
         let sources = Playlists {
-            music: self
-                .playlist
-                .as_deref()
-                .map(|s| youtube_url(s, true))
-                .transpose()?,
-            commercials: self
-                .commercials
-                .as_deref()
-                .map(|s| youtube_url(s, true))
-                .transpose()?,
+            music: self.playlist.as_ref().map(PlaylistId::url),
+            commercials: self.commercials.as_ref().map(PlaylistId::url),
         };
         if policy == CachePolicy::PreferCache
             && let Some(saved) = Snapshot::read(path, &sources)
         {
             log_info!("Loaded cached playlists from {}", path.display());
-            return Ok(saved);
+            return Ok((saved, false));
         }
 
         let fresh = Snapshot {
-            songs: self.fetch_list(sources.music.as_deref()).await?,
-            spots: self.fetch_list(sources.commercials.as_deref()).await?,
+            songs: self.fetch_list(self.playlist.as_ref()).await?,
+            spots: self.fetch_list(self.commercials.as_ref()).await?,
             sources,
         };
         if let Err(err) = fresh.save(path) {
@@ -98,6 +88,6 @@ impl Library {
         } else {
             log_info!("Saved fresh playlists to {}", path.display());
         }
-        Ok(fresh)
+        Ok((fresh, true))
     }
 }

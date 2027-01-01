@@ -675,6 +675,10 @@ impl Player {
         let task = tokio::spawn(stream::play(
             Arc::clone(voice),
             track,
+            self.station
+                .library
+                .youtube
+                .then_some(self.station.library.provider),
             paused,
             position_tx,
             delay,
@@ -1002,7 +1006,7 @@ mod tests {
         player.command(request("update", "")).await?;
         assert_eq!(player.radio.songs.len(), 1);
         assert!(player.command(request("update", "typo")).await.is_err());
-        player.station.library.playlist = Some("PLexample123".into());
+        player.station.library.playlist = Some("PLexample123".to_owned().try_into()?);
         assert!(player.command(request("update", "force")).await.is_err());
         assert_eq!(player.radio.songs.len(), 1);
         player.station.library.playlist = None;

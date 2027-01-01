@@ -7,6 +7,7 @@
       "library": {
         "directory": "library",
         "youtube": true,
+        "provider": "yt-dlp",
         "playlist": null,
         "commercials": null
       },

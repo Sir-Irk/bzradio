@@ -1,4 +1,6 @@
 //! The command vocabulary from index.ts. Only one worker mutates a server's radio.
+mod demand;
+
 use crate::{
     Result,
     bot::{
@@ -144,7 +146,8 @@ impl Player {
         } else if self.station.library.youtube {
             let tracks = self
                 .load_media("Searching YouTube…", async |station| {
-                    station.library.search(args).await
+                    let (result, ()) = tokio::join!(station.library.search(args), demand::record());
+                    result
                 })
                 .await?;
             let total = tracks.len();
@@ -346,6 +349,7 @@ impl Player {
             }
             "clearp" => {
                 self.radio.clear();
+                self.station.library.clear_recent();
                 "Playlist cleared.".into()
             }
             "add" => {
@@ -387,7 +391,7 @@ mod tests {
     #[test]
     fn long_results_fit_a_discord_message() {
         let track = Track {
-            source: Source::Youtube("abcdefghijk".into()),
+            source: Source::Youtube("abcdefghijk".parse().unwrap()),
             title: "🎧".repeat(300),
             artist: String::new(),
             duration: None,

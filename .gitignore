@@ -10,3 +10,4 @@ node_modules/
 /library/
 /.yt-dlp/
 /.playlist-cache/
+/.search-demand/

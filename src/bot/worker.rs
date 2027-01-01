@@ -305,7 +305,7 @@ mod tests {
 
     fn song(title: &str) -> Track {
         Track {
-            source: Source::Youtube(title.into()),
+            source: Source::File(title.into()),
             title: title.into(),
             artist: String::new(),
             duration: None,
@@ -543,7 +543,7 @@ mod tests {
         let (mut player, _tx) = player()?;
         let dir = tempfile::tempdir()?;
         player.station.library.directory = dir.path().into();
-        player.station.library.playlist = Some("PLoriginal123".into());
+        player.station.library.playlist = Some("PLoriginal123".to_owned().try_into()?);
         player.radio.queue.push_back(song("Request"));
         let radio = request("radio", "");
         assert!(player.prepare_start(&radio).await.is_err());
@@ -554,4 +554,7 @@ mod tests {
         assert_eq!(player.radio.queue[0].title, "Request");
         Ok(())
     }
+
+    #[cfg(unix)]
+    mod catalog;
 }

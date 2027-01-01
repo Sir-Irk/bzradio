@@ -248,7 +248,7 @@ mod tests {
         ])
         .songs;
         for (i, track) in tracks.iter_mut().enumerate() {
-            track.source = Source::Youtube(format!("{i:011}"));
+            track.source = Source::Youtube(format!("{i:011}").parse().unwrap());
         }
         tracks.push(tracks[2].clone());
         rank_youtube("mr indianapolis", &mut tracks);

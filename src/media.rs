@@ -6,16 +6,38 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{process::Command, time::timeout};
-use url::Url;
+use tokio::{
+    process::Command,
+    time::{Instant, timeout},
+};
+
+mod id;
+mod yt_dlp;
+pub use id::{PlaylistId, VideoId};
+pub use yt_dlp::{youtube, youtube_problem};
 
 mod cache;
 pub use cache::CachePolicy;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub enum Provider {
+    #[default]
+    #[serde(rename = "yt-dlp")]
+    YtDlp,
+}
+
+trait Catalog {
+    fn video(&self, id: &VideoId) -> impl Future<Output = Result<Video>> + Send;
+    fn playlist(&self, id: &PlaylistId) -> impl Future<Output = Result<Vec<Video>>> + Send;
+    fn search(&self, query: &str) -> impl Future<Output = Result<Vec<Video>>> + Send;
+}
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -23,14 +45,18 @@ pub struct Library {
     pub directory: PathBuf,
     #[serde(default)]
     pub youtube: bool,
-    pub playlist: Option<String>,
-    pub commercials: Option<String>,
+    #[serde(default)]
+    pub provider: Provider,
+    pub playlist: Option<PlaylistId>,
+    pub commercials: Option<PlaylistId>,
+    #[serde(skip)]
+    recent: Arc<Mutex<VecDeque<(Instant, Track)>>>,
 }
 
 // Only these metadata fields can reach the cache. Never store stream URLs or file paths.
 #[derive(Deserialize, Serialize)]
 struct Video {
-    id: String,
+    id: VideoId,
     title: String,
     channel: Option<String>,
     uploader: Option<String>,
@@ -39,7 +65,7 @@ struct Video {
 
 impl Video {
     fn valid(&self) -> bool {
-        valid_video_id(&self.id) && !self.title.trim().is_empty()
+        !self.title.trim().is_empty()
     }
 
     fn into_track(self) -> Track {
@@ -56,81 +82,6 @@ fn length(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds)
         .ok()
         .filter(|d| !d.is_zero())
-}
-
-fn valid_id(id: &str) -> bool {
-    id.bytes()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-}
-
-fn valid_video_id(id: &str) -> bool {
-    id.len() == 11 && valid_id(id)
-}
-
-fn youtube_url(text: &str, playlist: bool) -> Result<String> {
-    let text = text.trim_matches(['<', '>']);
-    let mut id = text.to_owned();
-    if let Ok(url) = Url::parse(text) {
-        let host = url.host_str().unwrap_or_default();
-        if url.scheme() != "https"
-            || !matches!(
-                host,
-                "youtube.com"
-                    | "www.youtube.com"
-                    | "music.youtube.com"
-                    | "m.youtube.com"
-                    | "youtu.be"
-            )
-        {
-            return Err("Use a YouTube HTTPS link.".into());
-        }
-        id = if !playlist && (host == "youtu.be" || url.path().starts_with("/shorts/")) {
-            url.path().rsplit('/').next().unwrap_or_default().to_owned()
-        } else {
-            let key = if playlist { "list" } else { "v" };
-            url.query_pairs()
-                .find(|(k, _)| k == key)
-                .ok_or("Missing YouTube ID.")?
-                .1
-                .into_owned()
-        };
-    }
-    if !valid_id(&id) {
-        return Err("Invalid YouTube ID.".into());
-    }
-    if playlist && (10..=100).contains(&id.len()) {
-        Ok(format!("https://www.youtube.com/playlist?list={id}"))
-    } else if !playlist && id.len() == 11 {
-        Ok(format!("https://www.youtube.com/watch?v={id}"))
-    } else {
-        Err("Invalid YouTube link or ID.".into())
-    }
-}
-
-pub fn youtube() -> Command {
-    // Keep the extractor and its JS support package on matching releases.
-    let local = Path::new(".yt-dlp/venv/bin/yt-dlp");
-    let mut cmd = if local.is_file() {
-        let mut cmd = Command::new(local);
-        cmd.env_remove("PYTHONPATH");
-        cmd
-    } else {
-        Command::new("yt-dlp")
-    };
-    cmd.kill_on_drop(true).stdin(Stdio::null()).args([
-        "--ignore-config",
-        "--js-runtimes",
-        "node",
-        "--quiet",
-        "--no-warnings",
-        "--socket-timeout",
-        "10",
-        "--retries",
-        "2",
-        "--extractor-retries",
-        "1",
-    ]);
-    cmd
 }
 
 // A bad track can be skipped without tearing down a working voice connection.
@@ -152,157 +103,73 @@ impl std::fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
-// Never echo raw tool output into Discord. It can contain temporary media URLs.
-pub fn youtube_problem(stderr: &[u8]) -> SourceError {
-    use SourceError::*;
-    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    if text.contains("http error 429") {
-        RateLimited
-    } else if text.contains("confirm your age") || text.contains("age-restricted") {
-        Unavailable("YouTube requires age verification for this video.")
-    } else if text.contains("private video") || text.contains("video unavailable") {
-        Unavailable("That YouTube video is private or unavailable.")
-    } else if text.contains("sign in") {
-        Unavailable("YouTube requires a signed-in session for this request.")
-    } else if text.contains("requested format is not available") {
-        Unavailable("YouTube offered no playable audio format.")
-    } else if text.contains("http error 403") {
-        Retryable("YouTube denied the audio request (HTTP 403).")
-    } else if text.contains("timed out") {
-        Retryable("The YouTube request timed out.")
-    } else {
-        Retryable("yt-dlp could not load the YouTube source.")
-    }
-}
-
-fn parse_entry(row: serde_json::Value) -> Result<Option<Video>> {
-    // Flat playlists can give private videos a nonempty placeholder title.
-    // Count the row for completeness but never put it in rotation or the cache.
-    let unavailable = row["availability"] == "private"
-        || row.get("title").is_some_and(serde_json::Value::is_null);
-    if unavailable && row["id"].as_str().is_some_and(valid_video_id) {
-        return Ok(None);
-    }
-    let video: Video =
-        serde_json::from_value(row).map_err(|_| "Invalid YouTube metadata. Try again.")?;
-    if !video.valid() {
-        return Err("Invalid YouTube entry. Try again.".into());
-    }
-    Ok(Some(video))
-}
-
-fn parse_playlist(output: &[u8]) -> Result<Vec<Video>> {
-    #[derive(Deserialize)]
-    struct Playlist {
-        #[serde(rename = "_type")]
-        kind: String,
-        playlist_count: usize,
-        entries: Vec<serde_json::Value>,
-    }
-
-    let list: Playlist = serde_json::from_slice(output)
-        .map_err(|_| "Incomplete YouTube playlist metadata. Try again.")?;
-    // Require a matching count even when the extractor reports zero entries.
-    if list.kind != "playlist" || list.playlist_count != list.entries.len() {
-        return Err("YouTube returned an incomplete playlist. Try again.".into());
-    }
-    list.entries
-        .into_iter()
-        .filter_map(|entry| parse_entry(entry).transpose())
-        .collect()
-}
-
-fn parse_videos(output: &[u8]) -> Result<Vec<Video>> {
-    let mut videos = Vec::new();
-    let mut rows = 0;
-    let mut expected = None;
-    for line in output
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let row: serde_json::Value =
-            serde_json::from_slice(line).map_err(|_| "Incomplete YouTube metadata. Try again.")?;
-        rows += 1;
-        if let Some(count) = row["playlist_count"].as_u64() {
-            if expected.is_some_and(|previous| previous != count) {
-                return Err("The playlist length changed during the fetch. Try again.".into());
-            }
-            expected = Some(count);
-        }
-        if let Some(video) = parse_entry(row)? {
-            videos.push(video);
-        }
-    }
-    if expected.is_some_and(|count| rows != count) {
-        return Err("YouTube returned an incomplete playlist. Try again.".into());
-    }
-    if videos.is_empty() {
-        return Err("No accessible YouTube tracks found.".into());
-    }
-    Ok(videos)
-}
+// Worker lookups use cloned station handles. Share just this bounded list,
+// never the voice state or a lock held across an await.
+const FRESH_FOR: Duration = Duration::from_secs(3600);
+const MAX_RECENT: usize = 4096;
 
 impl Library {
-    async fn fetch(&self, target: &str, playlist: bool) -> Result<Vec<Video>> {
+    fn catalog(&self) -> Result<impl Catalog> {
         if !self.youtube {
             return Err("YouTube is disabled for this station.".into());
         }
-        let output = timeout(
-            Duration::from_secs(90),
-            youtube()
-                .args([
-                    "--flat-playlist",
-                    "--skip-download",
-                    // Per-video output cannot distinguish an empty list from a
-                    // silent extractor. Ask for playlist-level metadata too.
-                    if playlist {
-                        "--dump-single-json"
-                    } else {
-                        "--dump-json"
-                    },
-                    "--",
-                    target,
-                ])
-                .output(),
-        )
-        .await
-        .map_err(|_| "YouTube metadata timed out.")?
-        .map_err(|_| "Could not start yt-dlp.")?;
-        if !output.status.success() {
-            return Err(youtube_problem(&output.stderr).into());
-        }
-        if playlist {
-            parse_playlist(&output.stdout)
-        } else {
-            parse_videos(&output.stdout)
+        Ok(match self.provider {
+            Provider::YtDlp => yt_dlp::YtDlp,
+        })
+    }
+
+    pub fn clear_recent(&self) {
+        self.recent.lock().unwrap().clear();
+    }
+
+    fn remember(&self, tracks: &[Track], fetched: Instant) {
+        let mut recent = self.recent.lock().unwrap();
+        for track in tracks {
+            if recent.len() == MAX_RECENT {
+                recent.pop_back();
+            }
+            recent.push_front((fetched, track.clone()));
         }
     }
 
     pub async fn video(&self, url: &str) -> Result<Track> {
-        self.fetch(&youtube_url(url, false)?, false)
-            .await?
-            .into_iter()
-            .next()
-            .map(Video::into_track)
-            .ok_or_else(|| "No video found.".into())
+        let catalog = self.catalog()?;
+        let id: VideoId = url.parse()?;
+        let now = Instant::now();
+        {
+            let recent = self.recent.lock().unwrap();
+            if let Some((_, track)) = recent.iter().find(|(at, track)| {
+                matches!(&track.source, Source::Youtube(key) if key == &id)
+                    && now.duration_since(*at) < FRESH_FOR
+            }) {
+                return Ok(track.clone());
+            }
+        }
+        let track = catalog.video(&id).await?.into_track();
+        self.remember(std::slice::from_ref(&track), now);
+        Ok(track)
     }
 
     pub async fn playlist(&self, url: &str) -> Result<Vec<Track>> {
-        let videos = self.fetch(&youtube_url(url, true)?, true).await?;
-        Ok(videos.into_iter().map(Video::into_track).collect())
+        let catalog = self.catalog()?;
+        let id = PlaylistId::try_from(url.to_owned())?;
+        let now = Instant::now();
+        let tracks: Vec<_> = catalog
+            .playlist(&id)
+            .await?
+            .into_iter()
+            .map(Video::into_track)
+            .collect();
+        self.remember(&tracks, now);
+        Ok(tracks)
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<Track>> {
-        let mut target = format!("ytsearch10:{query}");
-        if !query
-            .split_whitespace()
-            .any(|word| word.eq_ignore_ascii_case("music"))
-        {
-            target.push_str(" music");
-        }
-        let videos = self.fetch(&target, false).await?;
+        let now = Instant::now();
+        let videos = self.catalog()?.search(query).await?;
         let mut tracks = videos.into_iter().map(Video::into_track).collect();
         crate::radio::rank_youtube(query, &mut tracks);
+        self.remember(&tracks, now);
         Ok(tracks)
     }
 
@@ -314,9 +181,26 @@ impl Library {
         let mut songs = scan(&self.directory).await?;
         let mut spots = scan(&self.directory.join("commercials")).await?;
         if self.playlist.is_some() || self.commercials.is_some() {
-            let lists = self.configured_playlists(cache_file, policy).await?;
+            let now = Instant::now();
+            let (lists, fetched) = self.configured_playlists(cache_file, policy).await?;
+            let song_start = songs.len();
+            let spot_start = spots.len();
             songs.extend(lists.songs.into_iter().map(Video::into_track));
             spots.extend(lists.spots.into_iter().map(Video::into_track));
+            // v2 has no fetch date. Only a successful pair of live reads
+            // can replace the fresh view, even on an additive update.
+            if fetched {
+                let recent = spots[spot_start..]
+                    .iter()
+                    .chain(&songs[song_start..])
+                    .rev()
+                    .take(MAX_RECENT)
+                    .map(|track| (now, track.clone()))
+                    .collect();
+                *self.recent.lock().unwrap() = recent;
+            }
+        } else if policy == CachePolicy::Fetch {
+            self.clear_recent();
         }
         Ok((songs, spots))
     }
@@ -417,6 +301,20 @@ mod local_tests {
     use serde_json::json;
 
     #[test]
+    fn existing_configs_default_to_the_cli_and_reject_unknown_providers() -> Result<()> {
+        let existing: Library =
+            serde_json::from_value(json!({"directory": "test", "youtube": true}))?;
+        assert_eq!(existing.provider, Provider::YtDlp);
+        let unknown =
+            serde_json::from_value::<Library>(json!({"directory": "test", "provider": "native"}));
+        let error = unknown.err().unwrap().to_string();
+        assert!(error.contains("native") && error.contains("yt-dlp"));
+        let local: Library = serde_json::from_value(json!({"directory": "test"}))?;
+        assert!(!local.youtube && local.catalog().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn stream_and_container_tags_are_searchable() {
         let opus = json!({
             "streams": [{"tags": {"TITLE": "Road Trip", "ArTiSt": "First Artist"}}],
@@ -455,98 +353,5 @@ mod local_tests {
         assert_eq!(local_track("song.ogg".into(), &info).unwrap().title, "song");
         info["streams"] = json!([]);
         assert!(local_track("video.mp4".into(), &info).is_none());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn direct_video_and_search_exclude_private_entries() {
-        let public = r#"{"id":"abcdefghijk","title":"Song"}"#;
-        let private = r#"{"id":"01234567890","title":"Hidden","availability":"private"}"#;
-        assert_eq!(parse_videos(public.as_bytes()).unwrap()[0].title, "Song");
-        assert!(parse_videos(private.as_bytes()).is_err());
-        let results = format!("{private}\n{public}");
-        let videos = parse_videos(results.as_bytes()).unwrap();
-        assert_eq!(videos.len(), 1);
-        assert_eq!(videos[0].title, "Song");
-    }
-
-    #[test]
-    fn playlist_rejects_incomplete_or_invalid_rows() {
-        for bad in [
-            r#"{"_type":"playlist","playlist_count":2,"entries":[{"id":"abcdefghijk","title":"Song"}]}"#,
-            r#"{"_type":"playlist","playlist_count":1,"entries":[{"id":"abcdefghijk"}]}"#,
-            r#"{"_type":"playlist","playlist_count":1,"entries":[{"id":"bad","availability":"private"}]}"#,
-            r#"{"_type":"video","playlist_count":0,"entries":[]}"#,
-        ] {
-            assert!(parse_playlist(bad.as_bytes()).is_err());
-        }
-    }
-
-    #[test]
-    fn playlist_counts_unavailable_rows_but_rejects_partial_results() {
-        let first = r#"{"id":"abcdefghijk","title":"Song","playlist_count":2}"#;
-        let complete = format!(
-            "{first}\n{}",
-            r#"{"id":"01234567890","title":null,"playlist_count":2}"#
-        );
-        assert_eq!(parse_videos(complete.as_bytes()).unwrap().len(), 1);
-        for bad in [
-            "",
-            first,
-            "{}",
-            &format!("{first}\n{{"),
-            &format!("{first}\nnull"),
-        ] {
-            assert!(parse_videos(bad.as_bytes()).is_err());
-        }
-    }
-
-    #[test]
-    fn source_errors_do_not_expose_temporary_links() {
-        assert_eq!(
-            youtube_problem(
-                b"ERROR: HTTP Error 403: Forbidden https://example.com/?signature=private"
-            )
-            .to_string(),
-            "YouTube denied the audio request (HTTP 403)."
-        );
-        assert!(
-            youtube_problem(b"Sign in to confirm your age")
-                .to_string()
-                .contains("age verification")
-        );
-        assert!(
-            !youtube_problem(b"private data")
-                .to_string()
-                .contains("private data")
-        );
-    }
-
-    #[test]
-    fn explicit_hosts_and_ids_only() {
-        let canonical = "https://www.youtube.com/watch?v=abcdefghijk";
-        for input in [
-            "https://youtu.be/abcdefghijk?t=7",
-            "<https://www.youtube.com/watch?v=abcdefghijk&list=x>",
-        ] {
-            assert_eq!(youtube_url(input, false).unwrap(), canonical);
-        }
-        for input in [
-            "file:///etc/passwd",
-            "--config",
-            "https://youtube.com.example/watch?v=abcdefghijk",
-            "https://127.0.0.1/watch?v=abcdefghijk",
-            "https://youtu.be/bad",
-        ] {
-            assert!(youtube_url(input, false).is_err());
-        }
-        assert_eq!(
-            youtube_url("https://youtube.com/watch?v=X&list=PL1234567890", true).unwrap(),
-            "https://www.youtube.com/playlist?list=PL1234567890"
-        );
     }
 }
